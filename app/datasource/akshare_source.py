@@ -87,8 +87,12 @@ class AkShareSource(DataSource):
     def get_spots(self, codes: list[str]) -> dict[str, dict]:
         """批量实时行情（新浪 hq.sinajs.cn 一次拉多只）。
 
-        返回 {code: {"name": 名称, "price": 最新价, "prev_close": 昨收, "change_pct": 涨跌幅%}}；
-        无有效行情的标的不出现。
+        返回 {code: {"name", "open", "price", "high", "low", "prev_close",
+        "change_pct", "volume"}}；无有效行情的标的不出现。
+
+        带上 open/high/low 是为了让盘中合成的那根"今日 K 线"有真实 OHLC——
+        只用「昨收当开盘」会让唐奇安/布林这类看高低点的策略在盘中判断失真。
+        字段口径：新浪返回的是**未复权**原始价，与 qfq 历史对齐由调用方处理。
         """
         if not codes:
             return {}
@@ -116,10 +120,19 @@ class AkShareSource(DataSource):
                 continue
             try:
                 price = float(f[3]); prev = float(f[2]) if f[2] else price
+
+                def _num(idx):
+                    """字段缺失/为空/为 0 时返回 None（盘前 open/high/low 常为 0）。"""
+                    try:
+                        v = float(f[idx])
+                        return v if v > 0 else None
+                    except (IndexError, ValueError):
+                        return None
             except ValueError:
                 continue
             out[key] = {
                 "name": f[0], "price": price, "prev_close": prev,
+                "open": _num(1), "high": _num(4), "low": _num(5), "volume": _num(8),
                 "change_pct": (price / prev - 1) * 100 if prev else 0.0,
             }
         return out

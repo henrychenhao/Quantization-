@@ -16,10 +16,11 @@ from app import db
 from app.account import core as account
 from app.datasource.akshare_source import AkShareSource
 from app.datasource.base import is_etf
-from app.datasource.kline_store import get_or_fetch
+from app.datasource.kline_store import StaleDataError, get_or_fetch
 from app.engine.outcome import strategy_stats
 from app.indicators import boll, donchian_high, donchian_low, ma, macd, rsi
 from app.strategy import registry
+from app.trading_calendar import prev_trade_day
 
 _STRATEGY_KNOWLEDGE = {
     "double_ma": "双均线交叉：MA5 上穿 MA20（金叉）买入，下穿（死叉）卖出。趋势跟随型，震荡市易被反复打脸。",
@@ -113,7 +114,12 @@ def _volume_ctx(df) -> str:
 def stock_context(code: str, cfg: dict) -> str:
     """个股诊断上下文：行情摘要 + 指标读数 + 六策略触发状态 + 持仓。"""
     source = AkShareSource()
-    df = get_or_fetch(code, source, cfg["data"]["kline_dir"])
+    # 与信号引擎同一新鲜度口径：AI 若基于几天前的 K 线，结论会对不上信号中心
+    try:
+        df = get_or_fetch(code, source, cfg["data"]["kline_dir"], min_last=prev_trade_day())
+    except StaleDataError as e:
+        return (f"【{code}】本地行情已过期（{e}），无法生成技术面上下文。"
+                f"请先执行一次「收盘数据同步」，或稍后重试。")
     if df is None or df.empty or len(df) < 30:
         return f"【{code}】本地行情数据不足（不足 30 根 K 线），无法生成技术面上下文。"
 

@@ -47,7 +47,10 @@ CREATE TABLE IF NOT EXISTS trade (
     shares INTEGER NOT NULL,
     fee REAL DEFAULT 0,
     traded_at TEXT DEFAULT (datetime('now','localtime')),
-    note TEXT
+    note TEXT,
+    origin TEXT DEFAULT 'manual',      -- manual / signal / import（存量导入）
+    build_date TEXT,                   -- 真实建仓日：导入流水的 traded_at 只是录入时间
+    build_date_src TEXT                -- user（用户确认）/ inferred（按成本价回溯）
 );
 CREATE TABLE IF NOT EXISTS account (
     id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -143,6 +146,19 @@ def init_db() -> None:
         wl_cols = {r[1] for r in conn.execute("PRAGMA table_info(watchlist)")}
         if "industry" not in wl_cols:
             conn.execute("ALTER TABLE watchlist ADD COLUMN industry TEXT DEFAULT ''")
+        # 旧库迁移：trade 表补来源与真实建仓日
+        # 导入券商存量持仓时，traded_at 记的是**录入时间**（同一秒批量写入），
+        # 真实成交日早于它；不区分这两者，持有天数/时间止损/回合收益率全错。
+        tr_cols = {r[1] for r in conn.execute("PRAGMA table_info(trade)")}
+        if "origin" not in tr_cols:
+            conn.execute("ALTER TABLE trade ADD COLUMN origin TEXT DEFAULT 'manual'")
+        if "build_date" not in tr_cols:
+            conn.execute("ALTER TABLE trade ADD COLUMN build_date TEXT")
+        if "build_date_src" not in tr_cols:
+            conn.execute("ALTER TABLE trade ADD COLUMN build_date_src TEXT")
+        # 回填历史数据：备注里写明"导入"的流水标记为 import（幂等，不覆盖已有标记）
+        conn.execute("UPDATE trade SET origin='import' "
+                     "WHERE origin='manual' AND note LIKE '%导入%'")
 
 
 # ---------- watchlist ----------
@@ -245,6 +261,15 @@ def set_signal_status(sid: int, status: str) -> None:
                      (status, sid))
 
 
+def ignore_all_pending() -> int:
+    """一键忽略：把全部待处理信号置为已忽略，返回影响条数。"""
+    with db() as conn:
+        cur = conn.execute(
+            "UPDATE signal SET status='ignored', followed_at=datetime('now','localtime') "
+            "WHERE status='pending'")
+        return cur.rowcount
+
+
 def set_signal_outcomes(sid: int, ret_1d: float | None, ret_5d: float | None,
                         ret_20d: float | None, settled_at: str | None) -> None:
     with db() as conn:
@@ -342,12 +367,37 @@ def del_strategy_custom(code: str) -> None:
         conn.execute("DELETE FROM strategy_params WHERE code=?", (code,))
 
 
-def add_trade(signal_id: int | None, code: str, side: str, price: float, shares: int, fee: float, note: str = "") -> None:
+def add_trade(signal_id: int | None, code: str, side: str, price: float, shares: int,
+              fee: float, note: str = "", origin: str = "manual",
+              build_date: str | None = None) -> int:
+    """记一笔流水，返回 id。
+
+    origin='import' 表示券商存量持仓导入——此时 traded_at 是录入时间，
+    真实成交日放在 build_date（可为空，由账本体检回溯后回填）。
+    """
     with db() as conn:
-        conn.execute(
-            "INSERT INTO trade(signal_id,code,side,price,shares,fee,note) VALUES(?,?,?,?,?,?,?)",
-            (signal_id, code, side, price, shares, fee, note),
+        cur = conn.execute(
+            "INSERT INTO trade(signal_id,code,side,price,shares,fee,note,origin,build_date,"
+            "build_date_src) VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (signal_id, code, side, price, shares, fee, note, origin, build_date,
+             "user" if build_date else None),
         )
+        return cur.lastrowid
+
+
+def set_trade_build_date(tid: int, build_date: str | None, src: str = "user") -> None:
+    """回填/清除某笔流水的真实建仓日。src: user（用户确认）/ inferred（算法推测）。"""
+    with db() as conn:
+        if build_date:
+            conn.execute("UPDATE trade SET build_date=?, build_date_src=? WHERE id=?",
+                         (build_date, src, tid))
+        else:
+            conn.execute("UPDATE trade SET build_date=NULL, build_date_src=NULL WHERE id=?", (tid,))
+
+
+def set_trade_origin(tid: int, origin: str) -> None:
+    with db() as conn:
+        conn.execute("UPDATE trade SET origin=? WHERE id=?", (origin, tid))
 
 
 def get_cash() -> float:
@@ -366,6 +416,19 @@ def init_cash(cash: float) -> None:
     """首次使用初始化现金与初始资金（幂等）。"""
     with db() as conn:
         conn.execute("INSERT OR IGNORE INTO account(id,cash,initial_cash) VALUES(1,?,?)", (cash, cash))
+
+
+def set_initial_cash(cash: float) -> None:
+    """重设收益率基准（总盈亏 / 收益率的分母）。
+
+    只在「按券商总盈亏对齐」时使用：initial_cash 一旦被改，历史收益率
+    曲线与策略归因的基准都会跟着变，因此调用方必须让用户显式确认。
+    """
+    with db() as conn:
+        cur = conn.execute("UPDATE account SET initial_cash=? WHERE id=1", (float(cash),))
+        if cur.rowcount == 0:
+            conn.execute("INSERT INTO account(id,cash,initial_cash) VALUES(1,0,?)",
+                         (float(cash),))
 
 
 def get_initial_cash() -> float:

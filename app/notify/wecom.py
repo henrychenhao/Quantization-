@@ -62,11 +62,14 @@ def signal_msg(code: str, name: str, side: str, strategy_name: str, reason: str,
 
 
 def signal_msg_merged(code: str, name: str, side: str, ref_price: float,
-                      strategies: list[dict], cash: float | None = None) -> str:
+                      strategies: list[dict], cash: float | None = None,
+                      extra_note: str | None = None) -> str:
     """同标的同向多策略合并推送（防刷屏，吸收自同类平台）。
 
     strategies: [{strategy_name, reason, shares, amount}, ...] —— 各策略
     建议量独立展示，不互相覆盖（各策略资金闸门口径不同，取最大值会误导）。
+    extra_note: 附注（如「溢价数据不可用，本次未做溢价过滤」）。校验环节
+    静默失效时必须在正文里说出来，否则用户会以为保护已生效。
     """
     arrow = "🔴 拟买入" if side == "buy" else "🟢 拟卖出"
     resonate = f"（{len(strategies)} 个策略共振）" if len(strategies) > 1 else ""
@@ -77,5 +80,7 @@ def signal_msg_merged(code: str, name: str, side: str, ref_price: float,
     for s in strategies:
         lines.append(f"- {s['strategy_name']}：建议 {s['shares']} 股（约 {s['amount']:,.0f} 元）")
         lines.append(f"  触发：{s['reason']}")
+    if extra_note:
+        lines.append(extra_note)
     lines.append("请自行决策下单，成交后在系统确认记账")
     return "\n".join(lines)

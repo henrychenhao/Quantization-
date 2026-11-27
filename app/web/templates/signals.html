@@ -78,7 +78,10 @@
 <div class="card">
   <div class="card-head">
     <h2>待处理信号 <span id="pend-count" class="tag" style="margin-left:6px"></span></h2>
-    <span class="hint">在券商完成交易后，点「已成交」回填真实价格与数量</span>
+    <div style="display:flex;align-items:center;gap:12px">
+      <span class="hint">在券商完成交易后，点「已成交」回填真实价格与数量</span>
+      <button class="btn sm danger" id="btn-ignore-all" onclick="ignoreAll()" style="display:none">全部忽略</button>
+    </div>
   </div>
   <div id="pending"></div>
 </div>
@@ -148,6 +151,7 @@ function load() {
       priceTxt: Number(s.ref_price).toFixed(3) }));
     const pend = items.filter(s => s.status === "pending");
     document.getElementById("pend-count").textContent = pend.length;
+    document.getElementById("btn-ignore-all").style.display = pend.length ? "inline-flex" : "none";
 
     document.getElementById("pending").innerHTML = pend.length
       ? pend.map(s => {
@@ -232,6 +236,16 @@ async function ignore(id) {
   if (!confirm("忽略该信号？")) return;
   try { await api(`/api/signals/${id}/ignore`, "POST"); toast("已忽略"); load(); }
   catch (e) { toast(e.message, "err"); }
+}
+
+/* 一键忽略：清空全部待处理信号（有信号时按钮才显示） */
+async function ignoreAll() {
+  const n = document.getElementById("pend-count").textContent;
+  if (!confirm(`一键忽略全部 ${n} 条待处理信号？\n（仅忽略不再提醒，当日同一信号不会重复推送）`)) return;
+  try {
+    const d = await api("/api/signals/ignore_all", "POST");
+    toast(`已忽略 ${d.ignored} 条信号`); load();
+  } catch (e) { toast(e.message, "err"); }
 }
 
 /* 触发频次（近 30 天，信号通胀体检） */

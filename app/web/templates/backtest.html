@@ -169,7 +169,8 @@ function render(d, capital, code) {
       <td class="num neg">${fmtPct(r.max_drawdown, false)}</td>
       <td class="num">${fmtNum(r.sharpe)}</td>
       <td class="num">${(r.win_rate * 100).toFixed(0)}%<span class="muted" style="font-size:11px"> · ${r.rounds}回合</span></td>
-      <td class="num">${r.n_trades}</td>
+      <td class="num">${r.profit_factor === null || r.profit_factor === undefined ? '—' : r.profit_factor.toFixed(2)}<span class="muted" style="font-size:11px"> · 期望${fmtPct(r.expectancy_ret || 0)}</span></td>
+      <td class="num">${r.n_trades}${r.blocked_total ? `<span class="muted" style="font-size:11px"> · 拦${r.blocked_total}</span>` : ""}</td>
       <td class="num">${fmtMoney(r.final_asset)}</td>
     </tr>`).join("");
 
@@ -210,7 +211,7 @@ function render(d, capital, code) {
         <table>
           <thead><tr>
             <th>策略</th><th>评级</th><th>总收益</th><th>年化</th><th>超额(vs持有)</th><th>最大回撤</th>
-            <th>夏普</th><th>胜率</th><th>交易笔数</th><th>期末资产</th>
+            <th>夏普</th><th>胜率</th><th>盈亏比</th><th>交易笔数</th><th>期末资产</th>
           </tr></thead>
           <tbody>${rows}</tbody>
         </table>

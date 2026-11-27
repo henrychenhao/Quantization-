@@ -16,7 +16,7 @@ CFG = {"data": {"kline_dir": "data/kline"}}
 def stub_kline(monkeypatch):
     """构造 60 根先跌后涨的行情，避开真实网络。"""
     closes = [50.0 - i * 0.2 for i in range(30)] + [44.0 + i * 0.3 for i in range(30)]
-    monkeypatch.setattr(analyst, "get_or_fetch", lambda *a: make_df(closes))
+    monkeypatch.setattr(analyst, "get_or_fetch", lambda *a, **k: make_df(closes))
     return closes
 
 
@@ -37,7 +37,7 @@ def test_stock_context_marks_etf_rules(stub_kline):
 
 
 def test_stock_context_insufficient_data(monkeypatch):
-    monkeypatch.setattr(analyst, "get_or_fetch", lambda *a: make_df([10.0] * 5))
+    monkeypatch.setattr(analyst, "get_or_fetch", lambda *a, **k: make_df([10.0] * 5))
     text = analyst.stock_context("600519", CFG)
     assert "数据不足" in text
 
@@ -53,7 +53,7 @@ def test_portfolio_context_with_position(seeded_account, monkeypatch):
     db.add_trade(None, "600519", "buy", 10.0, 1000, 5.0)
     # 最新价：打桩本地 K 线（收盘 11.0 → 浮盈 +10%）
     import app.datasource.kline_store as ks
-    monkeypatch.setattr(ks, "load_local", lambda *a: make_df([11.0] * 30))
+    monkeypatch.setattr(ks, "load_local", lambda *a, **k: make_df([11.0] * 30))
     text = analyst.portfolio_context()
     assert "600519" in text
     assert "1000 股" in text
@@ -145,3 +145,13 @@ def test_client_http_error_raises(monkeypatch):
     client = LLMClient({"api_key": "sk-bad"})
     with pytest.raises(RuntimeError, match="401"):
         list(client.stream_chat([{"role": "user", "content": "hi"}]))
+
+def test_stock_context_stale_kline(monkeypatch):
+    """本地 K 线过期：AI 上下文直接说明情况，不拿旧数据编技术面结论。"""
+    from app.datasource.kline_store import StaleDataError
+
+    def boom(*a, **k):
+        raise StaleDataError("600519 最新 K 线 2026-11-10 早于应有交易日 2026-11-20（停牌或数据源滞后）")
+    monkeypatch.setattr(analyst, "get_or_fetch", boom)
+    txt = analyst.stock_context("600519", CFG)
+    assert "已过期" in txt and "2026-11-20" in txt

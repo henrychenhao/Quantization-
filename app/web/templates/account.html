@@ -54,6 +54,11 @@
     <div class="value {{ 'pos' if day_pnl_total >= 0 else 'neg' }}">{{ "{:+,.0f}".format(day_pnl_total) }}</div>
     <div class="sub">按实时价 vs 昨收计算 · 盘中波动</div>
   </div>
+  <div class="stat">
+    <div class="label">累计分红</div>
+    <div class="value" style="color:var(--warn)">¥{{ "{:,}".format(dividend_total|round|int) }}</div>
+    <div class="sub">已到账并摊薄进持仓成本</div>
+  </div>
 </div>
 
 <div class="card">
@@ -72,11 +77,12 @@
   <div class="table-wrap">
     <table style="table-layout:fixed">
       <colgroup>
-        <col style="width:8%"><col style="width:11%"><col style="width:8%"><col style="width:10%"><col style="width:9%">
-        <col style="width:8%"><col style="width:9%"><col style="width:10%"><col style="width:9%"><col>
+        <col style="width:7%"><col style="width:10%"><col style="width:7%"><col style="width:6%"><col style="width:9%">
+        <col style="width:8%">{% if has_etf_pos %}<col style="width:8%">{% endif %}<col style="width:8%"><col style="width:9%"><col style="width:8%"><col>
       </colgroup>
       <thead><tr>
-        <th style="text-align:left">代码</th><th style="text-align:left">名称</th><th>持仓(股)</th><th>持仓成本</th><th>现价</th>
+        <th style="text-align:left">代码</th><th style="text-align:left">名称</th><th>持仓(股)</th><th>持有</th><th>持仓成本</th><th>现价</th>
+        {% if has_etf_pos %}<th title="场内溢价 = 现价/基金净值(IOPV)-1；溢价买入等于先亏这块">溢价</th>{% endif %}
         <th>当日涨跌</th><th>当日盈亏</th><th>市值</th><th>浮动盈亏</th><th style="text-align:left">建议操作</th>
       </tr></thead>
       <tbody>
@@ -87,8 +93,14 @@
           <td><span style="font-family:var(--mono);font-weight:600">{{ p.code }}</span></td>
           <td class="muted" style="text-align:left">{{ p.name or "—" }}</td>
           <td class="num">{{ p.shares }}</td>
+          <td class="num muted" title="按真实建仓日计算（导入的存量持仓需先在账本体检里确认）">
+            {{ p.holding_days ~ " 天" if p.holding_days is not none else "—" }}</td>
           <td class="num">{{ "%.4f"|format(p.avg_cost) }}</td>
           <td class="num" style="font-family:var(--mono)">{{ "%.3f"|format(p.last_price) }}</td>
+          {% if has_etf_pos %}
+          <td class="num prem-cell" style="font-family:var(--mono)"
+              data-code="{{ p.code }}" data-etf="{{ 1 if p.is_etf else 0 }}">—</td>
+          {% endif %}
           <td class="num {{ 'pos' if (dayp or 0) >= 0 else 'neg' }}">{{ "%+.2f%%"|format(dayp or 0) }}</td>
           <td class="num {{ 'pos' if p.day_pnl >= 0 else 'neg' }}"><strong>{{ "{:+,.0f}".format(p.day_pnl) }}</strong></td>
           <td class="num">¥{{ "{:,}".format(p.market_value|round|int) }}</td>
@@ -98,7 +110,7 @@
           </td>
         </tr>
         {% else %}
-        <tr><td colspan="10">
+        <tr><td colspan="{{ 12 if has_etf_pos else 11 }}">
           <div class="empty" style="border:none;padding:26px">
             <div class="t">暂无持仓</div>
             <div class="d">在「信号中心」对买入信号点「已成交」记账后，持仓会出现在这里</div>
@@ -108,6 +120,279 @@
       </tbody>
     </table>
   </div>
+</div>
+
+<div class="card">
+  <div class="card-head">
+    <h2>组合结构</h2>
+    {% if conc.alerts %}
+      <span class="adv-tag warn" style="margin-left:8px">{{ conc.alerts|length }} 条提示</span>
+    {% else %}
+      <span class="adv-tag profit" style="margin-left:8px">结构健康</span>
+    {% endif %}
+    <span class="hint">单标的 ≤ {{ "%.0f%%"|format(conc.limits.max_single_ratio * 100) }} · 行业 ≤ {{ "%.0f%%"|format(conc.limits.max_industry_ratio * 100) }} · 相关性 ≥ {{ "%.2f"|format(conc.limits.corr_threshold) }} 提示</span>
+  </div>
+  <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr))">
+    <div style="padding:14px 18px;border-right:1px solid var(--line-2)">
+      <div class="label" style="font-size:12px;color:var(--text-3);margin-bottom:10px">单标的占比</div>
+      {% for h in conc.holdings %}
+      {% set over = h.ratio > conc.limits.max_single_ratio %}
+      <div style="margin:9px 0">
+        <div style="display:flex;justify-content:space-between;font-size:12px">
+          <span><span style="font-family:var(--mono);font-weight:600">{{ h.code }}</span>
+            <span class="muted" style="margin-left:6px">{{ h.name }}</span></span>
+          <strong class="{{ 'neg' if over else '' }}">{{ "%.1f%%"|format(h.ratio * 100) }}</strong>
+        </div>
+        <div style="height:6px;background:#EEF1F7;border-radius:3px;margin-top:4px;overflow:hidden">
+          <div style="height:6px;width:{{ (h.ratio * 100)|round(1) }}%;border-radius:3px;background:{{ '#E24B4A' if over else 'var(--brand)' }}"></div>
+        </div>
+      </div>
+      {% endfor %}
+      <div class="muted" style="font-size:11.5px;margin-top:10px">
+        现金 {{ "%.1f%%"|format(conc.cash_ratio * 100) }} · {{ conc.n_positions }} 个持仓 · 总资产 ¥{{ "{:,}".format(conc.total|round|int) }}
+      </div>
+    </div>
+    <div style="padding:14px 18px">
+      <div class="label" style="font-size:12px;color:var(--text-3);margin-bottom:10px">提示</div>
+      {% for a in conc.alerts %}
+        <div style="margin:9px 0;font-size:12px;line-height:1.55">
+          <span class="adv-tag {{ 'warn' if a.level == 'warn' else 'hold' }}">{{ '超限' if a.kind in ('single', 'industry') else '关注' }}</span>
+          <span style="margin-left:6px">{{ a.text }}</span>
+        </div>
+      {% else %}
+        <div class="muted" style="font-size:12px">无超限项：单标的与行业占比都在阈值内</div>
+      {% endfor %}
+      <div class="muted" style="font-size:11.5px;margin-top:12px;line-height:1.6">
+        行业取「自选池」里的分类；相关性按近 {{ conc.limits.corr_window }} 个交易日收益率计算。
+        {% if conc.corr_note %}<br>{{ conc.corr_note }}{% endif %}
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="card">
+  <div class="card-head">
+    <h2>退出纪律</h2>
+    {% if exit_eval.danger %}
+      <span class="adv-tag danger" style="margin-left:8px">{{ exit_eval.danger }} 只破止损</span>
+    {% elif exit_eval["items"] %}
+      <span class="adv-tag warn" style="margin-left:8px">{{ exit_eval["items"]|length }} 条提醒</span>
+    {% else %}
+      <span class="adv-tag profit" style="margin-left:8px">无触发</span>
+    {% endif %}
+    <span class="hint">独立于策略信号 · 收盘后自动评估 · 规则见 config.yaml 的 exit 段</span>
+  </div>
+  {% if exit_eval["items"] %}
+  <div class="table-wrap">
+    <table>
+      <thead><tr>
+        <th style="text-align:left">标的</th><th>浮动盈亏</th><th>从最高点</th><th>持有</th>
+        <th style="text-align:left">触发规则</th>
+      </tr></thead>
+      <tbody>
+        {% for it in exit_eval["items"] %}
+        <tr>
+          <td style="text-align:left">
+            <span style="font-family:var(--mono);font-weight:600">{{ it.code }}</span>
+            <div class="muted" style="font-size:11px">{{ it.name or "—" }}</div>
+          </td>
+          <td class="num {{ 'neg' if it.pnl_pct < 0 else 'pos' }}"><strong>{{ "%+.1f%%"|format(it.pnl_pct * 100) }}</strong></td>
+          <td class="num muted">{{ "%+.1f%%"|format(it.drawdown * 100) }}</td>
+          <td class="num muted">{{ it.holding_days }} 天</td>
+          <td style="text-align:left">
+            {% for h in it.hits %}
+              <div style="margin:2px 0">
+                <span class="adv-tag {{ 'danger' if h.severity == 'danger' else ('warn' if h.severity == 'warn' else 'hold') }}">{{ h.severity }}</span>
+                <span style="margin-left:6px;font-size:12px">{{ h.text }}</span>
+              </div>
+            {% endfor %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <div class="empty" style="border:none;padding:22px"><div class="d">当前持仓未触发任何退出规则</div></div>
+  {% endif %}
+</div>
+
+<div class="card" id="ledger-audit">
+  {% set asum = audit.summary %}
+  {% set pending_n = asum.inferred + asum.ambiguous + asum.unknown + asum.suspicious + asum.no_data %}
+  {% set rows = audit["items"] | rejectattr("status", "equalto", "ok") | list %}
+  <div class="card-head">
+    <h2>账本体检</h2>
+    {% if pending_n %}
+      <span class="adv-tag warn" style="margin-left:8px">{{ pending_n }} 项待处理</span>
+    {% else %}
+      <span class="adv-tag profit" style="margin-left:8px">数据可信</span>
+    {% endif %}
+    <span class="hint">对照成交价与当日 K 线 · 识别补录流水并回溯真实建仓日</span>
+  </div>
+  <div style="padding:14px 18px;border-bottom:1px solid var(--line-2);font-size:12.5px;color:var(--text-2)">
+    流水 {{ asum.n_trades }} 笔 ·
+    已确认建仓日 <strong style="color:var(--down)">{{ asum.resolved }}</strong> 笔 ·
+    唯一匹配 <strong>{{ asum.inferred }}</strong> ·
+    多候选待认领 <strong>{{ asum.ambiguous }}</strong> ·
+    时间未知 <strong>{{ asum.unknown }}</strong> ·
+    价格待核对 <strong>{{ asum.suspicious }}</strong> ·
+    未记费用 <strong>{{ asum.zero_fee }}</strong> 笔{% if asum.zero_fee %}
+      <a href="#stmtCard" style="color:var(--brand);text-decoration:none;margin-left:4px">→ 粘贴交割单一次性补齐</a>{% endif %}
+    {% if asum.batch_import_ts %}
+      <div style="margin-top:4px;color:var(--text-3);font-size:11.5px">
+        检出一批同秒写入的流水（{{ asum.batch_import_ts|join("、") }}）——这是批量导入的特征，
+        其 <code>traded_at</code> 是录入时间，不是真实成交日。
+      </div>
+    {% endif %}
+    {% if asum.inferred %}
+      <div style="margin-top:10px">
+        <button class="btn primary sm" onclick="applyAllInferred()">采纳唯一匹配的推测（{{ asum.inferred }} 笔）</button>
+      </div>
+    {% endif %}
+  </div>
+  {% if rows %}
+  <div class="table-wrap">
+    <table>
+      <thead><tr>
+        <th style="text-align:left">标的</th><th style="text-align:center">方向</th>
+        <th>成交价</th><th>当日收盘</th><th>偏离</th>
+        <th style="text-align:left">判定</th><th style="text-align:left">建议建仓日</th>
+        <th style="text-align:right">操作</th>
+      </tr></thead>
+      <tbody>
+        {% for it in rows %}
+        <tr>
+          <td style="text-align:left"><span style="font-family:var(--mono);font-weight:600">{{ it.code }}</span>
+            <div class="muted" style="font-size:11px">{{ it.traded_at[:10] }} 录入</div></td>
+          <td style="text-align:center"><span class="badge {{ 'buy' if it.side == 'buy' else 'sell' }}">{{ "买入" if it.side == "buy" else "卖出" }}</span></td>
+          <td class="num">{{ "%.3f"|format(it.price) }}</td>
+          <td class="num">{{ it.bar_close if it.bar_close is defined else "—" }}</td>
+          <td class="num {{ 'neg' if (it.deviation or 0) < 0 else 'pos' }}">
+            {{ "%+.1f%%"|format((it.deviation or 0) * 100) if it.deviation is defined else "—" }}
+          </td>
+          <td style="text-align:left">
+            {% if it.status == "resolved" %}
+              <span class="adv-tag profit">已确认</span>
+            {% elif it.status == "inferred" %}
+              <span class="adv-tag danger">补录 · 唯一匹配</span>
+            {% elif it.status == "ambiguous" %}
+              <span class="adv-tag warn">补录 · 多候选</span>
+            {% elif it.status == "unknown" %}
+              <span class="adv-tag warn">导入 · 时间未知</span>
+            {% elif it.status == "suspicious" %}
+              <span class="adv-tag danger">价格待核对</span>
+            {% else %}
+              <span class="adv-tag hold">无本地行情</span>
+            {% endif %}
+            <div class="adv-note">{{ it.note_hint }}</div>
+          </td>
+          <td style="text-align:left;font-family:var(--mono)">
+            {% if it.build_date %}
+              {{ it.build_date }}
+              <div class="muted" style="font-size:11px">{{ {"user": "用户确认", "statement": "交割单"}.get(it.build_date_src, "算法推测") }}</div>
+            {% elif it.candidate_dates %}
+              {{ it.candidate_dates[0].date }}
+              <div class="muted" style="font-size:11px">收盘 {{ it.candidate_dates[0].close }}
+                {% if it.candidate_dates[0].ret_since is not none %}
+                  · 至今 <span class="{{ 'pos' if it.candidate_dates[0].ret_since >= 0 else 'neg' }}">{{ "%+.1f%%"|format(it.candidate_dates[0].ret_since * 100) }}</span>
+                {% endif %}
+                {% if it.candidate_dates|length > 1 %} · 共 {{ it.candidate_dates|length }} 个候选{% endif %}
+              </div>
+            {% else %}—{% endif %}
+          </td>
+          <td style="text-align:right">
+            {% if it.candidate_dates %}
+              <button class="btn ghost sm" onclick="applyBuildDate({{ it.trade_id }}, '{{ it.candidate_dates[0].date }}')" title="用价格最吻合的那天">采纳首选</button>
+              {% if it.candidate_dates|length > 1 %}
+                <button class="btn ghost sm" onclick='pickBuildDate({{ it.trade_id }}, "{{ it.code }}", {{ it.candidate_dates|tojson }})'>其他</button>
+              {% endif %}
+            {% endif %}
+            <button class="btn ghost sm" onclick='manualBuildDate({{ it.trade_id }}, "{{ it.code }}")'>{{ "改日期" if it.status == "resolved" else "手填" }}</button>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+</div>
+
+<div class="card" id="snapCard">
+  <div class="card-head">
+    <h2>持仓快照校准</h2>
+    <span class="adv-tag hold" style="margin-left:8px">先做这一步</span>
+    <span class="hint">券商持仓页给「结果」不给「过程」：能校准股数 / 成本 / 现金，不还原历史成交</span>
+  </div>
+  <div style="padding:14px 18px;border-bottom:1px solid var(--line-2)">
+    <div style="font-size:12.5px;color:var(--text-2);line-height:1.7">
+      账本按流水推导，跟券商对不上时先把「当前状态」校准过来——股数、成本价、可用现金一次对齐。
+      卖出价和费用没法从快照反推，差额会记成一笔<strong>成本调整</strong>（不伪造成交）。
+      它补的是「券商摊薄成本」与「本系统移动加权成本」的口径差，<strong>不是新增亏损</strong>；
+      差额越大，说明账本漏记的历史成交越多，越该补交割单。
+      校准后能用来做仓位、风控、退出纪律，但算历史胜率仍要导交割单。
+      <div class="muted" style="margin-top:6px">
+        每行一句 <code style="font-family:var(--mono)">代码 持仓 成本 [现价]</code>（空格分隔，已清仓的不用填），
+        也可以整段粘贴带表头的表格（证券代码 / 持仓数量 / 成本价 / 现价）。
+      </div>
+    </div>
+    <textarea id="snapText" spellcheck="false"
+      placeholder="601688 12400 18.891 17.300&#10;601179 13000 18.619 10.310&#10;300058 5400 15.454 11.310"
+      style="width:100%;height:104px;margin-top:10px;padding:10px 12px;border:1px solid var(--line);
+             border-radius:8px;font-family:var(--mono);font-size:11.5px;line-height:1.6;
+             background:var(--bg-2);color:var(--text);resize:vertical"></textarea>
+    <div style="margin-top:10px;display:flex;gap:16px;align-items:center;flex-wrap:wrap">
+      <label class="muted" style="font-size:12px;display:flex;gap:6px;align-items:center">
+        可用现金 ¥
+        <input id="snapCash" type="number" step="0.01" placeholder="{{ '%.2f'|format(cash) }}"
+          style="width:118px;padding:5px 8px;border:1px solid var(--line);border-radius:6px;
+                 background:var(--bg-2);color:var(--text);font-family:var(--mono);font-size:12px">
+      </label>
+      <label class="muted" style="font-size:12px;display:flex;gap:6px;align-items:center;cursor:pointer">
+        <input type="checkbox" id="snapInitChk"
+          onchange="document.getElementById('snapPnl').disabled=!this.checked">
+        按券商总盈亏校准初始资金
+      </label>
+      <input id="snapPnl" type="number" step="0.01" disabled placeholder="券商显示的总盈亏，如 -209901.54"
+        style="width:200px;padding:5px 8px;border:1px solid var(--line);border-radius:6px;
+               background:var(--bg-2);color:var(--text);font-family:var(--mono);font-size:12px">
+    </div>
+    <div style="margin-top:10px;display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+      <button class="btn primary sm" onclick="snapPreview()">解析并比对</button>
+      <span id="snapMsg" class="muted" style="font-size:11.5px"></span>
+    </div>
+  </div>
+  <div id="snapResult"></div>
+</div>
+
+<div class="card" id="stmtCard">
+  <div class="card-head">
+    <h2>交割单对账</h2>
+    <span class="adv-tag hold" style="margin-left:8px">外部事实源</span>
+    <span class="hint">券商导出的成交明细里有真实成交日与真实费用 · 只给建议，勾选后才落库</span>
+  </div>
+  <div style="padding:14px 18px;border-bottom:1px solid var(--line-2)">
+    <div style="font-size:12.5px;color:var(--text-2);line-height:1.7">
+      账本里的存量持仓是「按当前持仓反推」录入的：成交日其实是录入日，费用一律为 0。
+      券商 App 里导出「成交明细 / 交割单」，把表格**整段粘贴**过来（含表头行即可，抬头说明行会自动跳过），
+      下面会逐笔比对并给出建议。<br>
+      <span class="muted">费用为 0 的后果不是小数目：佣金最低 5 元，一笔 3000 元的交易费率能到 0.17%，
+      足以吃掉一整个网格档位的利润。</span>
+    </div>
+    <textarea id="stmtText" spellcheck="false"
+      placeholder="成交日期&#9;证券代码&#9;证券名称&#9;买卖标志&#9;成交价格&#9;成交数量&#9;成交金额&#9;手续费&#9;印花税&#10;2026-01-23&#9;601179&#9;中国西电&#9;证券买入&#9;15.793&#9;19500&#9;307963.50&#9;80.07&#9;0.00"
+      style="width:100%;height:104px;margin-top:10px;padding:10px 12px;border:1px solid var(--line);
+             border-radius:8px;font-family:var(--mono);font-size:11.5px;line-height:1.6;
+             background:var(--bg-2);color:var(--text);resize:vertical"></textarea>
+    <div style="margin-top:10px;display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+      <button class="btn primary sm" onclick="stmtPreview()">解析并对账</button>
+      <label class="muted" style="font-family:var(--mono);font-size:11.5px;cursor:pointer;display:flex;gap:5px;align-items:center">
+        <input type="checkbox" id="stmtShowOk" onchange="renderStmt()"> 显示完全一致的记录
+      </label>
+      <span id="stmtMsg" class="muted" style="font-size:11.5px"></span>
+    </div>
+  </div>
+  <div id="stmtResult"></div>
 </div>
 
 <div class="card">
@@ -123,13 +408,15 @@
       </tr></thead>
       <tbody>
         {% for t in trades %}
+        {% set side_txt = {"buy": "买入", "sell": "卖出", "dividend": "分红", "adjust": "成本调整"}.get(t.side, t.side) %}
+        {% set side_cls = "buy" if t.side == "buy" else ("sell" if t.side == "sell" else "div") %}
         <tr>
           <td class="muted" style="font-family:var(--mono);font-size:11.5px;text-align:left">{{ t.traded_at }}</td>
           <td style="text-align:left"><span style="font-family:var(--mono);font-weight:600">{{ t.code }}</span></td>
-          <td style="text-align:center"><span class="badge {{ 'buy' if t.side == 'buy' else 'sell' }}">{{ "买入" if t.side == "buy" else "卖出" }}</span></td>
-          <td class="num">{{ t.price }}</td>
-          <td class="num">{{ t.shares }}</td>
-          <td class="num">{{ "%.2f"|format(t.fee) }}</td>
+          <td style="text-align:center"><span class="badge {{ side_cls }}">{{ side_txt }}</span></td>
+          <td class="num" {% if t.side == "dividend" %}title="每股派息（税前）"{% elif t.side == "adjust" %}title="目标成本价（不是成交价）"{% endif %}>{{ t.price }}</td>
+          <td class="num" {% if t.side == "dividend" %}title="享受分红的股数"{% elif t.side == "adjust" %}title="快照校准时的持仓股数"{% endif %}>{{ t.shares }}</td>
+          <td class="num">{% if t.side == "adjust" %}<span class="muted">—</span>{% else %}{{ "%.2f"|format(t.fee) }}{% endif %}</td>
           <td class="muted" style="text-align:left">{{ t.note or "—" }}</td>
           <td style="text-align:right">
             <button class="btn ghost sm" onclick='editTrade({{ {"id": t.id, "price": t.price, "shares": t.shares, "fee": t.fee, "note": t.note or "", "code": t.code, "side": t.side} | tojson }})'>修改</button>
@@ -170,12 +457,282 @@
 
 {% block scripts %}
 <script>
-/* 手动记账：不依赖信号直接记一笔成交（如手动抄底/止盈），备注建议注明决策依据 */
+/* 手动记账：不依赖信号直接记一笔成交（如手动抄底/止盈），备注建议注明决策依据。
+   方向选「分红」时改为现金分红入账：填每股派息与分红股数，只增现金并摊薄成本，不改股数。 */
+const POS = {{ positions|tojson }};
+
+/* 溢价列：异步拉取，避免东财接口慢时拖住整页渲染。取不到就显示「—」并说明原因，
+   不留白——留白会被误读成「溢价 0%」。 */
+(function loadPremium() {
+  const cells = document.querySelectorAll('.prem-cell[data-etf="1"]');
+  if (!cells.length) return;
+  fetch('/api/premium').then(r => r.json()).then(d => {
+    cells.forEach(td => {
+      const it = (d.items || {})[td.dataset.code];
+      if (!it || it.premium == null) {
+        td.textContent = '—';
+        td.title = d.available ? '该标的无 IOPV 估值' : ('溢价数据不可用：' + (d.error || '原因未知'));
+        td.style.color = 'var(--muted)';
+        return;
+      }
+      const pct = it.premium * 100;
+      const over = d.max_premium > 0 && it.premium > d.max_premium;
+      td.textContent = (pct >= 0 ? '+' : '') + pct.toFixed(2) + '%';
+      td.style.color = over ? 'var(--warn)' : 'inherit';
+      td.style.fontWeight = over ? '700' : 'inherit';
+      td.title = `现价 ${it.price.toFixed(3)} / IOPV ${it.iopv.toFixed(3)}`
+        + (over ? `\n溢价超买入上限 ${(d.max_premium*100).toFixed(1)}%，该标的买入信号会被拦截` : '');
+    });
+  }).catch(() => { cells.forEach(td => { td.textContent = '—'; td.title = '溢价数据获取失败'; }); });
+})();
+
+/* ===== 交割单对账 =====
+   券商成交明细是账本的**外部事实源**：真实成交日与真实费用都在里面。
+   对账只列差异、给建议，是否落库由用户逐条勾选——算法猜错会污染账本，
+   而这个代价不可逆（现金与成本价都会被重推）。 */
+let STMT = null;        // 最近一次对账结果
+let STMT_ACTS = [];     // 扁平化的可勾选动作，索引与 checkbox 的 data-i 对应
+
+const SIDE_TXT = { buy: "买入", sell: "卖出", dividend: "分红" };
+const ST_CLS = { ok: "profit", fee_mismatch: "warn", date_mismatch: "warn",
+                 price_mismatch: "danger", shares_mismatch: "danger" };
+const ST_TXT = { ok: "一致", fee_mismatch: "费用不符", date_mismatch: "成交日不符",
+                 price_mismatch: "价格不符", shares_mismatch: "股数不符" };
+const ACT_TXT = { fill_fee: "补费用", update_price: "改成交价", build_date: "定成交日" };
+
+function _esc(s) {
+  return String(s == null ? "" : s).replace(/[&<>"]/g,
+    c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+}
+
+function _sideBadge(side) {
+  const cls = side === "buy" ? "buy" : (side === "sell" ? "sell" : "div");
+  return '<span class="badge ' + cls + '">' + (SIDE_TXT[side] || side) + "</span>";
+}
+
+function _qty(p, fee, date) {
+  return '<span style="font-family:var(--mono)">' + p.shares + " @ " + Number(p.price).toFixed(3) + "</span>"
+    + '<div class="muted" style="font-size:11px">费 ¥' + Number(fee || 0).toFixed(2) + "</div>"
+    + '<div class="muted" style="font-size:11px;font-family:var(--mono)">' + (date || "—") + "</div>";
+}
+
+async function stmtPreview() {
+  const text = document.getElementById("stmtText").value;
+  const msg = document.getElementById("stmtMsg");
+  const box = document.getElementById("stmtResult");
+  if (!text.trim()) { toast("请先粘贴交割单内容", "err"); return; }
+  msg.textContent = "解析中…";
+  try {
+    STMT = await api("/api/statement/preview", "POST", { text });
+    renderStmt();
+    msg.textContent = "解析完成";
+    setTimeout(() => { msg.textContent = ""; }, 2500);
+  } catch (e) {
+    msg.textContent = "";
+    box.innerHTML = '<div style="padding:16px 18px"><span class="adv-tag danger">解析失败</span>'
+      + '<div class="muted" style="margin-top:8px;font-size:12.5px;line-height:1.7">'
+      + _esc(e.message) + "</div></div>";
+  }
+}
+
+function renderStmt() {
+  const box = document.getElementById("stmtResult");
+  if (!STMT) { box.innerHTML = ""; return; }
+  const showOk = document.getElementById("stmtShowOk").checked;
+  const s = STMT.summary;
+  STMT_ACTS = [];
+
+  let html = '<div style="padding:12px 18px;border-bottom:1px solid var(--line-2);font-size:12.5px;color:var(--text-2)">'
+    + "交割单 <strong>" + s.stmt_rows + "</strong> 笔 · 匹配 <strong>" + s.matched + "</strong>"
+    + " · 完全一致 <strong>" + s.ok + "</strong>"
+    + " · 费用不符 <strong>" + s.fee_mismatch + "</strong>"
+    + " · 日期不符 <strong>" + s.date_mismatch + "</strong>"
+    + " · 账面有单无 <strong>" + s.ledger_only + "</strong>"
+    + " · 交割单有账无 <strong>" + s.stmt_only + "</strong>"
+    + (s.fee_gap > 0 ? ' · <span class="neg">漏记费用合计 ¥' + s.fee_gap.toFixed(2) + "</span>" : "")
+    + '<div class="muted" style="margin-top:5px;font-size:11.5px">交割单区间 '
+    + (s.range.start || "—") + " ~ " + (s.range.end || "—")
+    + " · 区间外的「账面独有」只是导出范围不够，不用处理</div></div>";
+
+  const pairs = STMT.pairs.filter(p => showOk || p.status !== "ok");
+  if (pairs.length) {
+    html += '<div class="table-wrap"><table><thead><tr>'
+      + '<th style="text-align:left">标的</th><th style="text-align:center">方向</th>'
+      + '<th>账面</th><th>交割单</th><th style="text-align:left">差异</th>'
+      + '<th style="text-align:left">采纳</th></tr></thead><tbody>';
+
+    pairs.forEach(p => {
+      const acts = p.actions.map(a => {
+        const i = STMT_ACTS.push({ kind: "pair", tid: p.trade_id,
+                                   field: a.type, value: a.value }) - 1;
+        return '<label style="display:flex;gap:5px;align-items:center;white-space:nowrap;font-size:11.5px">'
+          + '<input type="checkbox" class="stmt-act" data-i="' + i + '" checked> '
+          + ACT_TXT[a.type] + ' <span style="font-family:var(--mono)">' + _esc(a.value) + "</span></label>";
+      }).join("");
+      const issues = p.issues.length
+        ? p.issues.map(x => '<div class="adv-note">' + _esc(x.text) + "</div>").join("")
+        : '<span class="muted">—</span>';
+      html += "<tr><td style=\"text-align:left\">"
+        + '<span style="font-family:var(--mono);font-weight:600">' + p.code + "</span>"
+        + '<div class="muted" style="font-size:11px">' + _esc(p.name || "") + "</div></td>"
+        + '<td style="text-align:center">' + _sideBadge(p.side) + "</td>"
+        + '<td class="num">' + _qty(p.ledger, p.ledger.fee, p.ledger.date) + "</td>"
+        + '<td class="num">' + _qty(p.stmt, p.stmt.fee, p.stmt.date) + "</td>"
+        + '<td style="text-align:left"><span class="adv-tag ' + (ST_CLS[p.status] || "hold") + '">'
+        + ST_TXT[p.status] + "</span>" + issues + "</td>"
+        + '<td style="text-align:left">' + (acts || '<span class="muted">无需处理</span>') + "</td></tr>";
+    });
+    html += "</tbody></table></div>";
+  }
+
+  if (STMT.stmt_only.length) {
+    html += '<div style="padding:12px 18px 6px;font-size:12.5px;color:var(--text-2)">'
+      + '<strong class="neg">交割单有、账本没有</strong>（漏记的成交，勾选后补录）</div>'
+      + '<div class="table-wrap"><table><thead><tr>'
+      + '<th style="text-align:left">标的</th><th style="text-align:center">方向</th>'
+      + '<th>价量</th><th>日期</th><th style="text-align:left">补录</th></tr></thead><tbody>';
+    STMT.stmt_only.forEach(r => {
+      const i = STMT_ACTS.push({ kind: "add", row: {
+        code: r.code, side: r.side, shares: r.shares, price: r.price,
+        fee: r.fee, date: r.date, note: "交割单补录" } }) - 1;
+      html += "<tr><td style=\"text-align:left\">"
+        + '<span style="font-family:var(--mono);font-weight:600">' + r.code + "</span>"
+        + '<div class="muted" style="font-size:11px">' + _esc(r.name || "") + "</div></td>"
+        + '<td style="text-align:center">' + _sideBadge(r.side) + "</td>"
+        + '<td class="num">' + _qty(r, r.fee, r.date) + "</td>"
+        + '<td class="num muted">' + r.date + "</td>"
+        + '<td style="text-align:left"><label style="display:flex;gap:5px;align-items:center;font-size:11.5px">'
+        + '<input type="checkbox" class="stmt-act" data-i="' + i + '"> 补录这笔</label></td></tr>';
+    });
+    html += "</tbody></table></div>";
+  }
+
+  if (STMT.ledger_only.length) {
+    html += '<div style="padding:12px 18px 6px;font-size:12.5px;color:var(--text-2)">'
+      + "<strong>账面有、交割单没有</strong>"
+      + '<span class="muted" style="font-size:11.5px"> · 先确认导出区间是否覆盖这些日期</span></div>'
+      + '<div class="table-wrap"><table><thead><tr>'
+      + '<th style="text-align:left">标的</th><th style="text-align:center">方向</th>'
+      + '<th>价量</th><th>日期</th><th style="text-align:left">状态</th></tr></thead><tbody>';
+    STMT.ledger_only.forEach(r => {
+      const tag = r.in_range
+        ? '<span class="adv-tag warn">区间内缺失</span>'
+        : '<span class="adv-tag hold">区间外</span>';
+      html += "<tr><td style=\"text-align:left\">"
+        + '<span style="font-family:var(--mono);font-weight:600">' + r.code + "</span></td>"
+        + '<td style="text-align:center">' + _sideBadge(r.side) + "</td>"
+        + '<td class="num">' + _qty(r, r.fee, r.date) + "</td>"
+        + '<td class="num muted">' + (r.date || "—") + "</td>"
+        + '<td style="text-align:left">' + tag + '<div class="adv-note">'
+        + _esc(r.note || "") + "</div></td></tr>";
+    });
+    html += "</tbody></table></div>";
+  }
+
+  html += '<div style="padding:14px 18px;display:flex;gap:10px;align-items:center;flex-wrap:wrap">'
+    + '<button class="btn primary sm" onclick="stmtApply()">采纳勾选项</button>'
+    + '<button class="btn ghost sm" onclick="STMT=null;renderStmt();document.getElementById(\'stmtText\').value=\'\'">清空</button>'
+    + '<span class="muted" style="font-size:11.5px">落库后会按全部流水重推现金与持仓成本</span></div>';
+
+  box.innerHTML = html;
+}
+
+async function stmtApply() {
+  const picked = Array.from(document.querySelectorAll(".stmt-act:checked"));
+  if (!picked.length) { toast("没有勾选任何项", "err"); return; }
+  const byTid = {};
+  const addRows = [];
+  picked.forEach(ck => {
+    const a = STMT_ACTS[+ck.dataset.i];
+    if (!a) return;
+    if (a.kind === "add") { addRows.push(a.row); return; }
+    const d = byTid[a.tid] || (byTid[a.tid] = { trade_id: a.tid });
+    d[a.field] = a.value;
+  });
+  try {
+    const r = await api("/api/statement/apply", "POST",
+                        { decisions: Object.values(byTid), add_rows: addRows });
+    const n = r.applied.length + r.added.length;
+    const errs = (r.errors || []).length;
+    const dups = (r.skipped_dup || []).length;
+    toast("已更新 " + n + " 笔，现金 ¥" + r.cash.toLocaleString()
+          + (dups ? "（" + dups + " 笔重复已跳过）" : "")
+          + (errs ? "（" + errs + " 笔被拒）" : ""));
+    setTimeout(() => location.reload(), 900);
+  } catch (e) { toast(e.message, "err"); }
+}
+
+function holdingOf(code) {
+  const p = (POS || []).find(x => x.code === code.trim());
+  return p ? p.shares : null;
+}
+
+/* 账本体检：采纳推测建仓日 / 从候选里认领 / 手填 */
+async function applyBuildDate(tid, date) {
+  try {
+    await api(`/api/trades/${tid}/build-date`, "POST", { build_date: date });
+    toast(`建仓日已更新为 ${date}，持有天数与时间止损将按此计算`);
+    setTimeout(() => location.reload(), 500);
+  } catch (e) { toast(e.message, "err"); }
+}
+
+async function applyAllInferred() {
+  try {
+    const d = await api("/api/account/audit/apply", "POST", {});
+    toast(`已采纳 ${d.applied.length} 笔高置信度推测建仓日`);
+    setTimeout(() => location.reload(), 700);
+  } catch (e) { toast(e.message, "err"); }
+}
+
+function pickBuildDate(tid, code, cands) {
+  const rows = (cands || []).map(c => {
+    const ret = (c.ret_since === null || c.ret_since === undefined) ? ""
+      : `<span style="margin-left:8px;color:${c.ret_since >= 0 ? "var(--up)" : "var(--down)"}">至今 ${c.ret_since >= 0 ? "+" : ""}${(c.ret_since * 100).toFixed(1)}%</span>`;
+    return `
+    <div style="display:flex;justify-content:space-between;align-items:center;padding:9px 11px;border:1px solid var(--line-2);border-radius:8px;margin-bottom:8px">
+      <div><strong style="font-family:var(--mono)">${c.date}</strong>
+        <span class="muted" style="font-size:11.5px;margin-left:8px">收盘 ${c.close} · 偏差 ${(c.deviation * 100).toFixed(2)}%</span>${ret}</div>
+      <button class="btn ghost sm" onclick="applyBuildDate(${tid}, '${c.date}')">用这天</button>
+    </div>`;
+  }).join("");
+  openModal(`
+    <div class="modal">
+      <div class="modal-head">认领建仓日 · ${code}
+        <div class="sub">按价格吻合度排序，第一条最可能。同一价格会被反复触及，请按「当时的盈亏」对照认领。</div>
+      </div>
+      <div class="modal-body">${rows}</div>
+      <div class="modal-foot"><button class="btn" onclick="closeModal()">取消</button></div>
+    </div>`, () => {});
+}
+
+function manualBuildDate(tid, code) {
+  openModal(`
+    <div class="modal">
+      <div class="modal-head">手填建仓日 · ${code}
+        <div class="sub">按券商交割单上的真实成交日期填写，会用于持有天数与时间止损</div>
+      </div>
+      <div class="modal-body">
+        <div class="field"><label>真实建仓日</label><input class="input" type="date" id="bd-date"></div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn" onclick="closeModal()">取消</button>
+        <button class="btn primary" id="bd-submit">保存</button>
+      </div>
+    </div>`, () => {
+    document.getElementById("bd-submit").addEventListener("click", async () => {
+      const v = document.getElementById("bd-date").value;
+      if (!v) { toast("请选择日期", "err"); return; }
+      await applyBuildDate(tid, v);
+      closeModal();
+    });
+  });
+}
+
 document.getElementById("btn-manual").addEventListener("click", () => {
   openModal(`
     <div class="modal">
       <div class="modal-head">手动记账
-        <div class="sub">信号之外的调仓记这里 · 保存后现金与持仓按全部流水重推</div>
+        <div class="sub">信号之外的调仓 / 分红记这里 · 保存后现金与持仓按全部流水重推</div>
       </div>
       <div class="modal-body">
         <div class="field"><label>代码</label><input class="input" id="m-code" placeholder="如 000977"></div>
@@ -183,11 +740,12 @@ document.getElementById("btn-manual").addEventListener("click", () => {
           <select class="input" id="m-side">
             <option value="buy">买入</option>
             <option value="sell">卖出</option>
+            <option value="dividend">分红入账</option>
           </select>
         </div>
-        <div class="field"><label>实际成交价（元）</label><input class="input" id="m-price" type="number" step="0.001"></div>
-        <div class="field"><label>数量（股）</label><input class="input" id="m-shares" type="number" step="100"></div>
-        <div class="field"><label>费用（佣金+税费，元）</label><input class="input" id="m-fee" type="number" step="0.01" value="5"></div>
+        <div class="field"><label id="m-price-label">实际成交价（元）</label><input class="input" id="m-price" type="number" step="0.001"></div>
+        <div class="field"><label id="m-shares-label">数量（股）</label><input class="input" id="m-shares" type="number" step="100"></div>
+        <div class="field"><label id="m-fee-label">费用（佣金+税费，元）</label><input class="input" id="m-fee" type="number" step="0.01" value="5"></div>
         <div class="field"><label>备注（决策依据）</label><input class="input" id="m-note" placeholder="如：跌破 55 手动补仓"></div>
       </div>
       <div class="modal-foot">
@@ -195,15 +753,46 @@ document.getElementById("btn-manual").addEventListener("click", () => {
         <button class="btn primary" id="m-submit">保存</button>
       </div>
     </div>`, () => {
+      const sideEl = document.getElementById("m-side");
+      const codeEl = document.getElementById("m-code");
+      const sharesEl = document.getElementById("m-shares");
+      const feeEl = document.getElementById("m-fee");
+
+      function syncFields() {
+        const div = sideEl.value === "dividend";
+        document.getElementById("m-price-label").textContent = div ? "每股派息（元，税前）" : "实际成交价（元）";
+        document.getElementById("m-shares-label").textContent = div ? "分红股数（默认当前持仓）" : "数量（股）";
+        document.getElementById("m-fee-label").textContent = div ? "红利税（元，可留空）" : "费用（佣金+税费，元）";
+        feeEl.value = div ? 0 : 5;
+        if (div) {
+          const held = holdingOf(codeEl.value || "");
+          if (held) { sharesEl.value = held; }
+        }
+      }
+      sideEl.addEventListener("change", syncFields);
+      codeEl.addEventListener("blur", () => {
+        if (sideEl.value === "dividend") {
+          const held = holdingOf(codeEl.value || "");
+          if (held) sharesEl.value = held;
+        }
+      });
+
       document.getElementById("m-submit").addEventListener("click", async () => {
-        const code = document.getElementById("m-code").value.trim();
-        const side = document.getElementById("m-side").value;
+        const code = codeEl.value.trim();
+        const side = sideEl.value;
         const price = parseFloat(document.getElementById("m-price").value);
-        const shares = parseInt(document.getElementById("m-shares").value);
-        const fee = parseFloat(document.getElementById("m-fee").value) || 0;
+        const shares = parseInt(sharesEl.value);
+        const fee = parseFloat(feeEl.value) || 0;
         const note = document.getElementById("m-note").value.trim();
         if (!code || !(price > 0) || !(shares > 0)) { toast("代码、价格与数量必填且大于 0", "err"); return; }
         try {
+          if (side === "dividend") {
+            const d = await api("/api/trades/dividend", "POST", { code, per_share: price, shares, tax: fee, note });
+            closeModal();
+            toast(d.warning || `已入账分红：${d.code} ${d.shares} 股 × ${d.per_share} 元，到手 ¥${d.net}`);
+            setTimeout(() => location.reload(), 800);
+            return;
+          }
           const d = await api("/api/trades", "POST", { code, side, price, shares, fee, note });
           closeModal();
           toast(`已记账：${d.code} ${d.side === "buy" ? "买入" : "卖出"} ${d.shares} 股 @ ${d.price}`);
@@ -215,16 +804,19 @@ document.getElementById("btn-manual").addEventListener("click", () => {
 
 /* 账本纠错：修改一笔流水（价格/数量/费用/备注），保存后全量重推现金与持仓 */
 function editTrade(t) {
-  const sideTxt = t.side === "buy" ? "买入" : "卖出";
+  const sideTxt = { buy: "买入", sell: "卖出", dividend: "分红", adjust: "成本调整" }[t.side] || t.side;
+  const sideCls = { buy: "buy", sell: "sell", dividend: "div", adjust: "div" }[t.side] || "buy";
+  const isDiv = t.side === "dividend";
+  const isAdj = t.side === "adjust";   // 成本调整行不是成交：价格是目标成本，不是成交价
   openModal(`
     <div class="modal">
-      <div class="modal-head">修改流水 · ${t.code} <span class="badge ${t.side === "buy" ? "buy" : "sell"}" style="margin-left:6px">${sideTxt}</span>
+      <div class="modal-head">修改流水 · ${t.code} <span class="badge ${sideCls}" style="margin-left:6px">${sideTxt}</span>
         <div class="sub">按实际成交更正，保存后现金与持仓按全部流水重算</div>
       </div>
       <div class="modal-body">
-        <div class="field"><label>成交价（元）</label><input class="input" id="e-price" type="number" step="0.001" value="${t.price}"></div>
-        <div class="field"><label>成交数量（股）</label><input class="input" id="e-shares" type="number" step="100" value="${t.shares}"></div>
-        <div class="field"><label>费用（佣金+税费，元）</label><input class="input" id="e-fee" type="number" step="0.01" value="${t.fee}"></div>
+        <div class="field"><label>${isAdj ? "目标成本价（元）" : (isDiv ? "每股派息（元，税前）" : "成交价（元）")}</label><input class="input" id="e-price" type="number" step="0.001" value="${t.price}"></div>
+        <div class="field"><label>${isAdj ? "校准时的持仓股数" : (isDiv ? "分红股数" : "成交数量（股）")}</label><input class="input" id="e-shares" type="number" step="100" value="${t.shares}"></div>
+        <div class="field"><label>${isAdj ? "费用（调整行不计，保持 0）" : (isDiv ? "红利税（元）" : "费用（佣金+税费，元）")}</label><input class="input" id="e-fee" type="number" step="0.01" value="${t.fee}"></div>
         <div class="field"><label>备注（可选）</label><input class="input" id="e-note" value="${(t.note || "").replace(/"/g, "&quot;")}"></div>
       </div>
       <div class="modal-foot">
@@ -246,6 +838,165 @@ function editTrade(t) {
         } catch (e) { toast(e.message, "err"); }
       });
     });
+}
+
+/* ===== 持仓快照校准 =====
+   券商持仓页只有「结果」：股数、成本、市值都是当下的，没有成交过程。
+   所以校准必然要猜卖出价——猜出来的差额不能直接塞进现金里糊掉，
+   而是落成一条 adjust 成本调整流水，并在页面上把金额明确摆出来：
+   让用户知道这次校准抹平了多少已实现盈亏，而不是悄悄对齐。 */
+let SNAP_DATA = null;
+
+const SNAP_KIND = {
+  match: ["一致", "ignored"],
+  add: ["加仓", "buy"],
+  reduce: ["减仓", "sell"],
+  close: ["已清仓", "sell"],
+  new: ["新建仓", "buy"],
+};
+
+function _money(v) {
+  const n = Number(v || 0);
+  const s = Math.abs(n).toLocaleString("zh-CN",
+    { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  return (n < 0 ? "-¥" : "¥") + s;
+}
+
+async function snapPreview() {
+  const text = document.getElementById("snapText").value;
+  const msg = document.getElementById("snapMsg");
+  const box = document.getElementById("snapResult");
+  if (!text.trim()) { toast("请先粘贴券商持仓", "err"); return; }
+  msg.textContent = "解析中…";
+  try {
+    SNAP_DATA = await api("/api/account/snapshot/preview", "POST", { text });
+    renderSnap();
+    msg.textContent = "解析完成";
+    setTimeout(() => { msg.textContent = ""; }, 2500);
+  } catch (e) {
+    msg.textContent = "";
+    box.innerHTML = '<div style="padding:16px 18px"><span class="adv-tag danger">解析失败</span>'
+      + '<div class="muted" style="margin-top:8px;font-size:12.5px;line-height:1.7">'
+      + _esc(e.message) + "</div></div>";
+  }
+}
+
+function _snapActs(it) {
+  const out = [];
+  (it.actions || []).forEach(a => {
+    if (a.type === "buy") {
+      out.push('<span class="badge buy">买</span> ' + a.shares + " 股 @ "
+        + Number(a.price).toFixed(3));
+    } else if (a.type === "sell") {
+      out.push('<span class="badge sell">卖</span> ' + a.shares + " 股 @ "
+        + Number(a.price).toFixed(3));
+    } else if (a.type === "adjust") {
+      out.push('<span class="badge div">调</span> 成本 → '
+        + Number(a.price).toFixed(3));
+    }
+  });
+  if (!out.length) return '<span class="muted">无需改动</span>';
+  return out.join('<div style="height:3px"></div>')
+    + (it.est_price ? '<div class="muted" style="font-size:11px;margin-top:3px">成交价为估算</div>' : "");
+}
+
+function renderSnap() {
+  const box = document.getElementById("snapResult");
+  if (!SNAP_DATA) { box.innerHTML = ""; return; }
+  const s = SNAP_DATA.summary;
+  const items = SNAP_DATA.items;
+  const pending = items.filter(i => i.kind !== "match").length;
+
+  let html = '<div style="padding:12px 18px;border-bottom:1px solid var(--line-2);font-size:12.5px;color:var(--text-2)">'
+    + "券商 <strong>" + s.snap_rows + "</strong> 个标的 · 一致 <strong>" + s.match + "</strong>"
+    + " · 待调整 <strong>" + pending + "</strong>"
+    + " · 快照市值 <strong>" + _money(s.snap_market_value) + "</strong>";
+  if (s.cost_shift_total) {
+    // 成本上调 = 账本少记了已实现亏损（不利），按 A 股习惯用红；下调用绿
+    const color = s.cost_shift_total > 0 ? "var(--up)" : "var(--down)";
+    html += ' · 成本调整合计 <strong style="color:' + color + '">'
+      + _money(s.cost_shift_total) + "</strong>";
+  }
+  html += "</div>";
+
+  (SNAP_DATA.warnings || []).forEach(w => {
+    html += '<div style="padding:8px 18px;font-size:12px;color:var(--text-2)">'
+      + '<span class="adv-tag warn">提示</span> <span class="muted">' + _esc(w) + "</span></div>";
+  });
+  if ((SNAP_DATA.skipped || []).length) {
+    html += '<div style="padding:8px 18px;font-size:12px">'
+      + '<span class="adv-tag danger">跳过 ' + SNAP_DATA.skipped.length + " 行</span>"
+      + '<div class="muted" style="margin-top:6px;line-height:1.7">'
+      + SNAP_DATA.skipped.map(k => "· " + _esc(k.line) + " —— " + _esc(k.reason)).join("<br>")
+      + "</div></div>";
+  }
+
+  html += '<div class="table-wrap"><table><thead><tr>'
+    + '<th style="width:34px;text-align:center"></th>'
+    + '<th style="text-align:left">标的</th><th>账本</th><th>券商快照</th>'
+    + '<th style="text-align:left">将写入</th><th>成本调整</th>'
+    + "</tr></thead><tbody>";
+
+  items.forEach((it, i) => {
+    const meta = SNAP_KIND[it.kind] || [it.kind, "hold"];
+    const checked = it.kind !== "match" ? " checked" : "";
+    const shiftColor = it.cost_shift > 0 ? "var(--up)" : (it.cost_shift < 0 ? "var(--down)" : "");
+    html += "<tr>"
+      + '<td style="text-align:center"><input type="checkbox" data-si="' + i + '"' + checked + "></td>"
+      + "<td><strong>" + _esc(it.name) + "</strong>"
+      + '<div class="muted" style="font-size:11px;font-family:var(--mono)">' + it.code
+      + ' <span class="badge ' + meta[1] + '" style="font-size:10px">' + meta[0] + "</span></div></td>"
+      + '<td style="font-family:var(--mono)">' + it.ledger_shares + " @ "
+      + Number(it.ledger_cost).toFixed(3) + "</td>"
+      + '<td style="font-family:var(--mono)">' + it.snap_shares + " @ "
+      + Number(it.snap_cost).toFixed(3) + "</td>"
+      + '<td style="font-size:12px">' + _snapActs(it) + "</td>"
+      + '<td style="font-family:var(--mono);color:' + (shiftColor || "inherit") + '">'
+      + (it.cost_shift ? _money(it.cost_shift) : "—") + "</td>"
+      + "</tr>";
+  });
+  html += "</tbody></table></div>";
+
+  html += '<div style="padding:12px 18px;display:flex;gap:12px;align-items:center;flex-wrap:wrap">'
+    + '<button class="btn primary sm" onclick="snapApply()">应用校准</button>'
+    + '<span class="muted" style="font-size:11.5px">应用后按流水重推持仓与现金'
+    + "；成本调整只改成本，不是一次成交，不进胜率统计</span></div>";
+
+  box.innerHTML = html;
+}
+
+async function snapApply() {
+  if (!SNAP_DATA) return;
+  const items = SNAP_DATA.items.map((it, i) => {
+    const cb = document.querySelector('input[data-si="' + i + '"]');
+    return Object.assign({}, it, { apply: !!(cb && cb.checked) });
+  });
+  if (!items.some(x => x.apply)) { toast("没有勾选任何待校准项", "err"); return; }
+
+  const cashRaw = document.getElementById("snapCash").value;
+  const cash = cashRaw === "" ? null : parseFloat(cashRaw);
+  if (cash !== null && !(cash >= 0)) { toast("可用现金填写有误", "err"); return; }
+
+  let initial_cash = null;
+  if (document.getElementById("snapInitChk").checked) {
+    const pnl = parseFloat(document.getElementById("snapPnl").value);
+    if (!isFinite(pnl)) { toast("请填写券商显示的总盈亏", "err"); return; }
+    const baseCash = cash != null ? cash : SNAP_DATA.summary.ledger_cash;
+    initial_cash = +(baseCash + SNAP_DATA.summary.snap_market_value - pnl).toFixed(2);
+  }
+
+  const n = items.filter(x => x.apply).length;
+  const tip = "将写入 " + n + " 个标的的校准流水"
+    + (cash != null ? "，现金以 ¥" + Number(cash).toFixed(2) + " 为准" : "")
+    + (initial_cash != null ? "，初始资金改为 ¥" + Number(initial_cash).toFixed(2) : "")
+    + "。\n\n校准只修正当前持仓，历史成交仍需交割单。确认应用？";
+  if (!confirm(tip)) return;
+
+  try {
+    const r = await api("/api/account/snapshot/apply", "POST", { items, cash, initial_cash });
+    toast("已写入 " + r.written.length + " 笔校准流水，现金 " + _money(r.cash));
+    setTimeout(() => location.reload(), 900);
+  } catch (e) { toast(e.message, "err"); }
 }
 
 /* 资产走势（最近 90 日快照） */

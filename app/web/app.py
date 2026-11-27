@@ -17,7 +17,7 @@ from app.account import core as account
 from app.backtest.engine import Fees, run_backtest
 from app.backtest.report import compute_metrics
 from app.config import load_config
-from app.datasource import industry_map, sector, stock_dict
+from app.datasource import etf_premium, industry_map, sector, stock_dict
 from app.datasource.akshare_source import AkShareSource, INDEX_CODES
 from app.datasource.base import is_etf
 from app.datasource.kline_store import get_or_fetch
@@ -26,6 +26,7 @@ from app.engine.outcome import strategy_stats
 from app.engine.recommend import CATEGORY, recommend
 from app.notify import wecom
 from app.strategy import registry
+from app.trading_calendar import in_trading_session
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 STATIC_DIR = os.path.join(BASE, "static")
@@ -170,6 +171,8 @@ def page_account(request: Request):
             "code": c, "name": _name_of(c), "shares": p["shares"],
             "avg_cost": p["avg_cost"], "last_price": last, "prev_close": prev,
             "day_pct": day_pct, "day_pnl": day_pnl, "pnl_pct": pnl_pct,
+            "holding_days": account.holding_days(c),
+            "is_etf": is_etf(c),
             "market_value": mv, "advice": _position_advice(pnl_pct, day_pct, c in today_pending),
         })
         market_value += mv
@@ -179,15 +182,31 @@ def page_account(request: Request):
     init_cash = db.get_initial_cash()     # 以账本为准（config 仅首次建库）
     total_now = cash_now + market_value
     pnl = total_now - init_cash
+    dividend_total = sum(float(t["price"]) * t["shares"] - float(t["fee"])
+                         for t in db.list_trades() if t["side"] == "dividend")
     snap_rows = [{"date": s["snap_date"], "cash": float(s["cash"]),
                   "market_value": float(s["market_value"]), "total": float(s["total"])}
                  for s in db.list_snapshots(90)]
+    from app.account import audit as audit_mod
+    ledger_audit = audit_mod.audit(cfg)      # 本地 K 线，无网络开销
+    from app.engine import exits as exit_engine
+    exit_eval = exit_engine.evaluate(cfg)
+    for _it in exit_eval["items"]:
+        _it["name"] = _name_of(_it["code"])
+    from app.engine import concentration as conc_engine
+    live_prices = {c: (live.get(c) or {}).get("price") or 0.0 for c in codes}
+    conc = conc_engine.evaluate(cfg, live_prices)
     return templates.TemplateResponse(request, "account.html", {
         "active": "account", "cash": cash_now, "market_value": market_value,
         "total": total_now, "init_cash": init_cash, "pnl": pnl,
         "pnl_pct": (pnl / init_cash) if init_cash else 0,
         "day_pnl_total": day_pnl_total,
+        "dividend_total": dividend_total,
         "positions": positions,
+        "audit": ledger_audit,
+        "exit_eval": exit_eval,
+        "conc": conc,
+        "has_etf_pos": any(is_etf(c) for c in codes),
         "trades": db.list_trades(), "snapshots": snap_rows,
     })
 
@@ -402,6 +421,8 @@ def api_recommend(code: str, capital: float = 100000.0):
 
 class RunSignals(BaseModel):
     dry_run: bool = False
+    # 是否用实时价：不传则按当前时刻自动判断（盘中=True，收盘后=False）
+    spot: bool | None = None
 
 
 @app.get("/api/signals")
@@ -476,9 +497,13 @@ def api_scheduler_state():
 @app.post("/api/signals/run")
 def api_signals_run(body: RunSignals):
     try:
-        result = signal_engine.run_signals(cfg, dry_run=body.dry_run)
+        # 盘中默认取实时价：手动点"扫描"与 14:50 定时任务同一口径，
+        # 否则盘中扫描出来的信号其实是按昨天收盘算的，却记在今天名下。
+        spot = body.spot if body.spot is not None else in_trading_session()
+        result = signal_engine.run_signals(cfg, dry_run=body.dry_run, spot_mode=spot)
     except Exception as e:
         return JSONResponse(status_code=500, content={"error": str(e)})
+    result["spot_mode"] = spot
     return result
 
 
@@ -523,6 +548,24 @@ def api_manual_trade(body: ManualTradeReq):
         return JSONResponse(status_code=400, content={"error": str(e)})
 
 
+class DividendReq(BaseModel):
+    code: str
+    per_share: float
+    shares: int | None = None
+    tax: float = 0.0
+    note: str = ""
+
+
+@app.post("/api/trades/dividend")
+def api_add_dividend(body: DividendReq):
+    """现金分红入账：现金增加、成本摊薄，股数不变（不是卖出，受 T+1 无关）。"""
+    try:
+        return account.add_dividend(body.code.strip(), body.per_share,
+                                    body.shares, body.tax, body.note)
+    except ValueError as e:
+        return JSONResponse(status_code=400, content={"error": str(e)})
+
+
 @app.put("/api/trades/{tid}")
 def api_update_trade(tid: int, body: UpdateTradeReq):
     """账本纠错：修改一笔流水后全量重推现金与持仓。"""
@@ -532,10 +575,171 @@ def api_update_trade(tid: int, body: UpdateTradeReq):
         return JSONResponse(status_code=400, content={"error": str(e)})
 
 
+# ---------- 账本体检 ----------
+
+@app.get("/api/account/audit")
+def api_account_audit():
+    """体检流水：识别补录、回溯推测建仓日、列出数据质量缺陷（只读）。"""
+    from app.account import audit as audit_mod
+    return audit_mod.audit(cfg)
+
+
+@app.get("/api/exits")
+def api_exits():
+    """持仓退出评估：固定止损 / 移动止损 / 时间止损 / 趋势与策略背离。"""
+    from app.engine import exits as exit_engine
+    r = exit_engine.evaluate(cfg)
+    for it in r["items"]:
+        it["name"] = _name_of(it["code"])
+    return r
+
+
+@app.get("/api/concentration")
+def api_concentration():
+    """组合结构：单标的/行业占比 + 两两相关性 + 告警。"""
+    from app.engine import concentration as conc_engine
+    live = _live_quotes(list(account.positions().keys()))
+    prices = {c: (v or {}).get("price") or 0.0 for c, v in live.items()}
+    return conc_engine.evaluate(cfg, prices)
+
+
+@app.get("/api/premium")
+def api_premium(force: int = 0, ttl: int | None = None):
+    """本轮涉及的 ETF 场内溢价（现价 vs IOPV）。
+
+    只查「持仓 + 自选」里的 ETF，不拉全市场——扫描一次的开销要可控。
+    取不到数据时返回 available=false 与原因，前端据此显示「数据不可用」，
+    而不是留白让人误以为溢价为零。
+    """
+    codes = [c for c in list(account.positions()) +
+             [w["code"] for w in db.list_watchlist()] if is_etf(c)]
+    codes = list(dict.fromkeys(codes))
+    if not codes:
+        return {"available": False, "reason": "无 ETF 标的", "items": {}}
+    pc = cfg.get("premium") or {}
+    data = etf_premium.fetch(codes, ttl=ttl if ttl is not None else pc.get("ttl"),
+                             force=bool(force))
+    for c, v in data.items():
+        v["name"] = v.get("name") or _name_of(c)
+        v["cross_border"] = etf_premium.is_cross_border(v["name"], c)
+    st = etf_premium.status()
+    return {"available": bool(data), "error": st.get("error"),
+            "max_premium": float(pc.get("max_premium") or 0),
+            "warn_premium": float(pc.get("warn_premium") or 0),
+            "items": data}
+
+
+class SnapshotReq(BaseModel):
+    text: str
+
+
+@app.post("/api/account/snapshot/preview")
+def api_snapshot_preview(body: SnapshotReq):
+    """持仓快照校准（只读）：解析券商持仓页，逐项给出与账本的动作建议。
+
+    快照只描述「当前结果」，不含成交过程，所以这里的卖出价全部是估算值；
+    成本差额会单独列出来，让用户看清这次校准会抹平多少已实现盈亏。
+    """
+    from app.account import snapshot as snap_mod
+    try:
+        parsed = snap_mod.parse(body.text)
+    except ValueError as e:
+        return JSONResponse(status_code=400, content={"error": str(e)})
+    out = snap_mod.diff(parsed["rows"])
+    out["skipped"] = parsed["skipped"]
+    out["warnings"] = parsed["warnings"]
+    out["parsed_rows"] = [{k: r[k] for k in ("code", "name", "shares", "cost", "price")}
+                          for r in parsed["rows"]]
+    return out
+
+
+class SnapshotApplyReq(BaseModel):
+    items: list[dict] = []
+    cash: float | None = None
+    initial_cash: float | None = None
+
+
+@app.post("/api/account/snapshot/apply")
+def api_snapshot_apply(body: SnapshotApplyReq):
+    """按勾选落库：补记买卖 + 成本调整行，现金以券商「可用」为准。"""
+    from app.account import snapshot as snap_mod
+    try:
+        return snap_mod.apply(body.items, body.cash, body.initial_cash)
+    except ValueError as e:
+        return JSONResponse(status_code=400, content={"error": str(e)})
+
+
+class StatementReq(BaseModel):
+    text: str
+
+
+@app.post("/api/statement/preview")
+def api_statement_preview(body: StatementReq):
+    """交割单对账（只读）：解析券商导出的成交明细，逐笔列出与账本的差异。
+
+    不改账本——差异要不要采纳由用户在页面上逐条勾选，算法只给建议。
+    """
+    from app.account import statement as stmt_mod
+    try:
+        return stmt_mod.preview(body.text)
+    except ValueError as e:
+        return JSONResponse(status_code=400, content={"error": str(e)})
+
+
+class StatementApplyReq(BaseModel):
+    decisions: list[dict] = []
+    add_rows: list[dict] = []
+
+
+@app.post("/api/statement/apply")
+def api_statement_apply(body: StatementApplyReq):
+    """按勾选落库：补费用 / 补真实成交日 / 补录漏记的成交。"""
+    from app.account import statement as stmt_mod
+    try:
+        return stmt_mod.apply(body.decisions, body.add_rows)
+    except ValueError as e:
+        return JSONResponse(status_code=400, content={"error": str(e)})
+
+
+class AuditApplyReq(BaseModel):
+    trade_ids: list[int] | None = None
+
+
+@app.post("/api/account/audit/apply")
+def api_account_audit_apply(body: AuditApplyReq):
+    """采纳推测建仓日。不传 trade_ids 只应用高置信度项。"""
+    from app.account import audit as audit_mod
+    try:
+        return audit_mod.apply_inferred(cfg, body.trade_ids)
+    except ValueError as e:
+        return JSONResponse(status_code=400, content={"error": str(e)})
+
+
+class BuildDateReq(BaseModel):
+    build_date: str | None = None
+
+
+@app.post("/api/trades/{tid}/build-date")
+def api_set_build_date(tid: int, body: BuildDateReq):
+    """手工填写/清除某笔流水的真实建仓日。"""
+    from app.account import audit as audit_mod
+    try:
+        return audit_mod.set_build_date(tid, body.build_date)
+    except ValueError as e:
+        return JSONResponse(status_code=400, content={"error": str(e)})
+
+
 @app.post("/api/signals/{sid}/ignore")
 def api_signal_ignore(sid: int):
     db.set_signal_status(sid, "ignored")
     return {"ok": True}
+
+
+@app.post("/api/signals/ignore_all")
+def api_signals_ignore_all():
+    """一键忽略：清空全部待处理信号，返回忽略条数。"""
+    n = db.ignore_all_pending()
+    return {"ok": True, "ignored": n}
 
 
 # ---------- API: backtest ----------
@@ -574,8 +778,8 @@ def api_backtest(req: BacktestReq):
         rows.append({
             **_to(m), "code": sc, "name": strategy.name,
             "trades": [{"date": d.strftime("%Y-%m-%d"), "side": s,
-                        "price": round(p, 3), "shares": n}
-                       for (d, s, p, n) in res.trades],
+                        "price": round(p, 3), "shares": n, "fee": round(f, 2)}
+                       for (d, s, p, n, f) in res.trades],
         })
         eq = res.equity
         curves[sc] = [round(v, 2) for v in eq.tolist()]

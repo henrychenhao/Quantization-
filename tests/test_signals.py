@@ -2,6 +2,7 @@
 
 数据源与推送全部打桩，不触网、不推真消息。
 """
+import pandas as pd
 import pytest
 
 from app import db
@@ -18,7 +19,7 @@ CFG = {
 @pytest.fixture(autouse=True)
 def stub_network(monkeypatch):
     """替换行情获取与推送，避免任何真实网络调用。"""
-    monkeypatch.setattr(engine, "get_or_fetch", lambda code, source, d: _KLINE)
+    monkeypatch.setattr(engine, "get_or_fetch", lambda *a, **k: _KLINE)
     monkeypatch.setattr(engine.wecom, "push", lambda *a, **k: "mock")
     monkeypatch.setattr(engine.wecom, "init", lambda *a, **k: None)
 
@@ -65,7 +66,7 @@ def test_gate_dedup_skips_second_signal(seeded_account):
 
 def test_gate_bad_price_skipped(seeded_account, monkeypatch):
     _seed_watchlist()
-    monkeypatch.setattr(engine, "get_or_fetch", lambda *a: make_df([0.0] * 30))
+    monkeypatch.setattr(engine, "get_or_fetch", lambda *a, **k: make_df([0.0] * 30))
     r = engine.run_signals(CFG, dry_run=True)
     assert len(r["generated"]) == 0
     assert any("价格异常" in s["reason"] for s in r["skipped"])
@@ -84,7 +85,7 @@ def test_gate_sell_without_position_skipped(seeded_account, monkeypatch):
     # 布林均值回归反弹到位 → 卖信号，但无持仓 → 跳过
     db.update_watchlist(wid, strategies=["boll_mr"])
     closes = [50.0] * 30 + [40.0, 49.0, 50.0]  # 深跌反弹回中轨 → 最后一根卖
-    monkeypatch.setattr(engine, "get_or_fetch", lambda *a: make_df(closes))
+    monkeypatch.setattr(engine, "get_or_fetch", lambda *a, **k: make_df(closes))
     r = engine.run_signals(CFG, dry_run=True)
     assert len(r["generated"]) == 0
     assert any("无持仓" in s["reason"] for s in r["skipped"])
@@ -96,7 +97,7 @@ def test_sell_signal_caps_shares_at_position(seeded_account, monkeypatch):
     db.add_trade(None, "600519", "buy", 50.0, 300, 5.0)
     db.update_watchlist(wid, strategies=["boll_mr"])
     closes = [50.0] * 30 + [40.0, 49.0, 50.0]
-    monkeypatch.setattr(engine, "get_or_fetch", lambda *a: make_df(closes))
+    monkeypatch.setattr(engine, "get_or_fetch", lambda *a, **k: make_df(closes))
     r = engine.run_signals(CFG, dry_run=True)
     sells = [g for g in r["generated"] if g["side"] == "sell"]
     assert sells and sells[0]["shares"] == 300
@@ -115,7 +116,7 @@ def test_limit_up_blocks_buy_signal(seeded_account, monkeypatch):
     # 主板股涨停（昨收 10 → 涨停 11）：买入信号被过滤
     wid = _seed_watchlist(strategies=("double_ma",))
     closes = [10.0] * 25 + [11.0]  # 大涨触发金叉 + 恰好涨停
-    monkeypatch.setattr(engine, "get_or_fetch", lambda *a: make_df(closes))
+    monkeypatch.setattr(engine, "get_or_fetch", lambda *a, **k: make_df(closes))
     r = engine.run_signals(CFG, dry_run=True)
     assert r["generated"] == []
     assert any("涨停" in s["reason"] for s in r["skipped"])
@@ -126,7 +127,7 @@ def test_limit_down_blocks_sell_signal(seeded_account, monkeypatch):
     wid = _seed_watchlist(code="600519", strategies=("double_ma",))
     db.add_trade(None, "600519", "buy", 100.0, 300, 5.0)
     closes = [100.0] * 25 + [90.0]  # 大跌至跌停，MA5 下穿 MA20
-    monkeypatch.setattr(engine, "get_or_fetch", lambda *a: make_df(closes))
+    monkeypatch.setattr(engine, "get_or_fetch", lambda *a, **k: make_df(closes))
     r = engine.run_signals(CFG, dry_run=True)
     assert r["generated"] == []
     assert any("跌停" in s["reason"] for s in r["skipped"])
@@ -136,7 +137,7 @@ def test_etf_not_filtered_by_limit(seeded_account, monkeypatch):
     # ETF 不做涨跌停强制过滤
     wid = _seed_watchlist(code="513530", strategies=("double_ma",))
     closes = [1.0] * 25 + [1.1]
-    monkeypatch.setattr(engine, "get_or_fetch", lambda *a: make_df(closes))
+    monkeypatch.setattr(engine, "get_or_fetch", lambda *a, **k: make_df(closes))
     r = engine.run_signals(CFG, dry_run=True)
     assert len(r["generated"]) == 1
     assert not any("涨停" in s["reason"] for s in r["skipped"])
@@ -145,7 +146,7 @@ def test_etf_not_filtered_by_limit(seeded_account, monkeypatch):
 def test_spot_limit_up_blocks_buy(seeded_account, monkeypatch):
     # 盘中实时价涨停（昨收 50 → 实时 55，+10%）：唐奇安突破买入被过滤
     wid = _seed_watchlist(code="600519", strategies=("donchian",))
-    monkeypatch.setattr(engine, "get_or_fetch", lambda *a: make_df([50.0] * 30))
+    monkeypatch.setattr(engine, "get_or_fetch", lambda *a, **k: make_df([50.0] * 30))
     monkeypatch.setattr(engine.AkShareSource, "get_spots", _spot_fake(55.0, 50.0))
     r = engine.run_signals(CFG, dry_run=True, spot_mode=True)
     assert r["generated"] == []
@@ -165,7 +166,7 @@ def _spot_fake(price, prev_close=1.0):
 def test_spot_mode_uses_intraday_price(seeded_account, monkeypatch):
     # 历史 30 根平稳（qfq 昨收 50），盘中实时价深跌 → 跌破布林下轨，信号价 = 实时价
     wid = _seed_watchlist(strategies=("boll_mr",))
-    monkeypatch.setattr(engine, "get_or_fetch", lambda *a: make_df([50.0] * 30))
+    monkeypatch.setattr(engine, "get_or_fetch", lambda *a, **k: make_df([50.0] * 30))
     monkeypatch.setattr(engine.AkShareSource, "get_spots", _spot_fake(40.0, 50.0))
     r = engine.run_signals(CFG, dry_run=True, spot_mode=True)
     assert len(r["generated"]) == 1
@@ -175,7 +176,7 @@ def test_spot_mode_uses_intraday_price(seeded_account, monkeypatch):
 def test_spot_mode_adjusts_for_dividend_adjustment(seeded_account, monkeypatch):
     """复权口径统一：qfq 昨收 50，未复权昨收 100（10 送 10 后的口径差）→ 实时价应翻倍对齐。"""
     wid = _seed_watchlist(strategies=("boll_mr",))
-    monkeypatch.setattr(engine, "get_or_fetch", lambda *a: make_df([50.0] * 30))
+    monkeypatch.setattr(engine, "get_or_fetch", lambda *a, **k: make_df([50.0] * 30))
     # 未复权昨收 100，实时价 80 → 折算 qfq 口径 = 80 × (50/100) = 40
     monkeypatch.setattr(engine.AkShareSource, "get_spots", _spot_fake(80.0, 100.0))
     r = engine.run_signals(CFG, dry_run=True, spot_mode=True)
@@ -186,7 +187,7 @@ def test_spot_mode_adjusts_for_dividend_adjustment(seeded_account, monkeypatch):
 def test_spot_mode_suspended_price_skipped(seeded_account, monkeypatch):
     # 停牌/无实时价 → 跳过且不落库
     wid = _seed_watchlist(strategies=("boll_mr",))
-    monkeypatch.setattr(engine, "get_or_fetch", lambda *a: make_df([50.0] * 30))
+    monkeypatch.setattr(engine, "get_or_fetch", lambda *a, **k: make_df([50.0] * 30))
     monkeypatch.setattr(engine.AkShareSource, "get_spots", lambda self, codes: {})
     r = engine.run_signals(CFG, dry_run=False, spot_mode=True)
     assert r["generated"] == []
@@ -261,7 +262,7 @@ def test_merged_push_single_message_for_multi_strategies(seeded_account, monkeyp
     monkeypatch.setattr(engine.wecom, "push", lambda title, content, **k: calls.append((title, content)) or "mock")
     # 双均线 + 唐奇安都被同一根大阳线触发金叉/突破
     closes = [100.0] * 25 + [108.0]
-    monkeypatch.setattr(engine, "get_or_fetch", lambda *a: make_df(closes))
+    monkeypatch.setattr(engine, "get_or_fetch", lambda *a, **k: make_df(closes))
     wid = _seed_watchlist(code="600519", strategies=("double_ma", "donchian"))
     r = engine.run_signals(CFG, dry_run=False)
     assert len(r["generated"]) == 2                          # 两条信号落库
@@ -298,7 +299,7 @@ class _FakeSource:
 def test_intraday_extreme_move_skipped(seeded_account, monkeypatch):
     """盘中 |涨跌幅| 超阈值（默认 15%）的价格不生成信号（159107 异常价防护）。"""
     _seed_watchlist()
-    monkeypatch.setattr(engine, "get_or_fetch", lambda *a: make_df([100.0] * 26))
+    monkeypatch.setattr(engine, "get_or_fetch", lambda *a, **k: make_df([100.0] * 26))
     monkeypatch.setattr(engine, "AkShareSource",
                         lambda *a, **k: _FakeSource({"price": 120.0, "prev_close": 100.0,
                                                      "change_pct": 20.0}))
@@ -310,7 +311,7 @@ def test_intraday_extreme_move_skipped(seeded_account, monkeypatch):
 def test_intraday_normal_move_generates(seeded_account, monkeypatch):
     """盘中正常涨幅（8%）不受防护影响：横盘后当日拉升，双均线金叉照常触发。"""
     _seed_watchlist()
-    monkeypatch.setattr(engine, "get_or_fetch", lambda *a: make_df([100.0] * 26))
+    monkeypatch.setattr(engine, "get_or_fetch", lambda *a, **k: make_df([100.0] * 26))
     monkeypatch.setattr(engine, "AkShareSource",
                         lambda *a, **k: _FakeSource({"price": 108.0, "prev_close": 100.0,
                                                      "change_pct": 8.0}))
@@ -330,3 +331,196 @@ def test_signal_frequency_stats(seeded_account):
     assert agg[("double_ma", "600519")]["n"] == 2
     assert agg[("double_ma", "600519")]["day_cnt"] == 1     # 同日两条
     assert agg[("macd", "600519")]["n"] == 1
+
+
+# ---------- 现金滚动扣减（多标的同日买入不重复用同一份现金） ----------
+
+def test_cash_reserved_across_codes(seeded_account, monkeypatch):
+    """两个标的同日都触发买入：第二个只能按剩余现金估股数，不足一手则跳过。"""
+    _seed_watchlist(code="600519", strategies=("double_ma",))
+    _seed_watchlist(code="600000", strategies=("double_ma",))
+    r = engine.run_signals(CFG, dry_run=True)
+    assert len(r["generated"]) == 1                     # 现金 10 万只够一只满仓
+    first = r["generated"][0]
+    assert first["shares"] == pytest.approx(900)
+    reason = next(s["reason"] for s in r["skipped"] if s["code"] != first["code"])
+    assert "资金不足" in reason and "本轮其它信号已占用" in reason
+
+
+def test_same_code_strategies_share_one_slot(seeded_account, monkeypatch):
+    """同标的两个策略是备选，不互相挤占现金（各自都按全额估股数）。"""
+    closes = [100.0] * 25 + [108.0]
+    monkeypatch.setattr(engine, "get_or_fetch", lambda *a, **k: make_df(closes))
+    _seed_watchlist(code="600519", strategies=("double_ma", "donchian"))
+    r = engine.run_signals(CFG, dry_run=True)
+    assert len(r["generated"]) == 2
+    assert {g["shares"] for g in r["generated"]} == {900}
+
+
+def test_dry_run_also_reserves(seeded_account, monkeypatch):
+    """预览与实扫同一套口径：dry_run 也要按轮次扣减，否则预览出的建议量合计会超现金。"""
+    _seed_watchlist(code="600519", strategies=("double_ma",))
+    _seed_watchlist(code="600000", strategies=("double_ma",))
+    r = engine.run_signals(CFG, dry_run=True)
+    total = sum(g["price"] * g["shares"] for g in r["generated"])
+    assert total <= seeded_account
+
+
+# ---------- 局部数据过期 ----------
+
+def test_stale_kline_skipped(seeded_account, monkeypatch):
+    """本地缓存过期且补拉失败：跳过并给出原因，绝不用旧 K 线出信号。"""
+    from app.datasource.kline_store import StaleDataError
+    _seed_watchlist(strategies=("double_ma",))
+
+    def boom(*a, **k):
+        raise StaleDataError("600519 最新 K 线 2026-11-10 早于应有交易日 2026-11-20（停牌或数据源滞后）")
+    monkeypatch.setattr(engine, "get_or_fetch", boom)
+    r = engine.run_signals(CFG, dry_run=True)
+    assert r["generated"] == []
+    assert any("K线过期" in s["reason"] and "2026-11-20" in s["reason"] for s in r["skipped"])
+
+
+# ---------- 盘中合成 K 线：真实 OHLC / 覆盖今日半根 / 复权对齐 ----------
+
+def test_merge_spot_bar_uses_real_ohlc():
+    today = pd.Timestamp.now().normalize()
+    dates = list(pd.bdate_range("2025-01-01", periods=3)) + [today]
+    df = make_df([10.0, 11.0, 12.0, 13.0], dates=dates)   # 今日已有的半根 close=13
+    info = {"price": 15.0, "prev_close": 12.0, "open": 14.0,
+            "high": 15.5, "low": 13.8, "volume": 5000}
+    out, spot = engine._merge_spot_bar(df, info, today)
+    assert spot == pytest.approx(15.0)
+    assert len(out) == 4                                  # 覆盖今日半根，不新增一行
+    bar = out.iloc[-1]
+    assert [bar["open"], bar["high"], bar["low"], bar["close"]] == [14.0, 15.5, 13.8, 15.0]
+
+
+def test_merge_spot_bar_falls_back_when_ohlc_missing():
+    """盘前/接口缺字段时（open/high/low 为 0）退化为现价，不产生 0 值 K 线。"""
+    today = pd.Timestamp.now().normalize()
+    df = make_df([10.0, 12.0], dates=list(pd.bdate_range("2025-01-01", periods=2)))
+    out, _ = engine._merge_spot_bar(df, {"price": 13.0, "prev_close": 12.0}, today)
+    bar = out.iloc[-1]
+    assert [bar["open"], bar["high"], bar["low"], bar["close"]] == [13.0, 13.0, 13.0, 13.0]
+
+
+def test_merge_spot_bar_applies_qfq_factor_to_all_prices():
+    """除权口径：未复权昨收 24、qfq 昨收 12 → 因子 0.5，OHLC 全部折算。"""
+    today = pd.Timestamp.now().normalize()
+    df = make_df([10.0, 12.0], dates=list(pd.bdate_range("2025-01-01", periods=2)))
+    info = {"price": 30.0, "prev_close": 24.0, "open": 28.0, "high": 31.0, "low": 27.0}
+    out, spot = engine._merge_spot_bar(df, info, today)
+    bar = out.iloc[-1]
+    assert spot == pytest.approx(15.0)
+    assert [round(float(bar[c]), 2) for c in ("open", "high", "low", "close")] == [14.0, 15.5, 13.5, 15.0]
+
+
+# ---------- 现金滚动扣减（多标的同日买入不重复用同一份现金） ----------
+
+def test_cash_reserved_across_codes(seeded_account, monkeypatch):
+    """两个标的同日都触发买入：第二个只能按剩余现金估股数，不足一手则跳过。"""
+    _seed_watchlist(code="600519", strategies=("double_ma",))
+    _seed_watchlist(code="600000", strategies=("double_ma",))
+    r = engine.run_signals(CFG, dry_run=True)
+    assert len(r["generated"]) == 1                     # 现金 10 万只够一只满仓
+    first = r["generated"][0]
+    assert first["shares"] == pytest.approx(900)
+    reason = next(s["reason"] for s in r["skipped"] if s["code"] != first["code"])
+    assert "资金不足" in reason and "本轮其它信号已占用" in reason
+
+
+def test_same_code_strategies_share_one_slot(seeded_account, monkeypatch):
+    """同标的两个策略是备选，不互相挤占现金（各自都按全额估股数）。"""
+    closes = [100.0] * 25 + [108.0]
+    monkeypatch.setattr(engine, "get_or_fetch", lambda *a, **k: make_df(closes))
+    _seed_watchlist(code="600519", strategies=("double_ma", "donchian"))
+    r = engine.run_signals(CFG, dry_run=True)
+    assert len(r["generated"]) == 2
+    assert {g["shares"] for g in r["generated"]} == {900}
+
+
+def test_dry_run_also_reserves(seeded_account, monkeypatch):
+    """预览与实扫同一套口径：dry_run 也要按轮次扣减，否则预览出的建议量合计会超现金。"""
+    _seed_watchlist(code="600519", strategies=("double_ma",))
+    _seed_watchlist(code="600000", strategies=("double_ma",))
+    r = engine.run_signals(CFG, dry_run=True)
+    total = sum(g["price"] * g["shares"] for g in r["generated"])
+    assert total <= seeded_account
+
+
+# ---------- 局部数据过期 ----------
+
+def test_stale_kline_skipped(seeded_account, monkeypatch):
+    """本地缓存过期且补拉失败：跳过并给出原因，绝不用旧 K 线出信号。"""
+    from app.datasource.kline_store import StaleDataError
+    _seed_watchlist(strategies=("double_ma",))
+
+    def boom(*a, **k):
+        raise StaleDataError("600519 最新 K 线 2026-11-10 早于应有交易日 2026-11-20（停牌或数据源滞后）")
+    monkeypatch.setattr(engine, "get_or_fetch", boom)
+    r = engine.run_signals(CFG, dry_run=True)
+    assert r["generated"] == []
+    assert any("K线过期" in s["reason"] and "2026-11-20" in s["reason"] for s in r["skipped"])
+
+
+# ---------- 盘中合成 K 线：真实 OHLC / 覆盖今日半根 / 复权对齐 ----------
+
+def test_merge_spot_bar_uses_real_ohlc():
+    today = pd.Timestamp.now().normalize()
+    dates = list(pd.bdate_range("2025-01-01", periods=3)) + [today]
+    df = make_df([10.0, 11.0, 12.0, 13.0], dates=dates)   # 今日已有的半根 close=13
+    info = {"price": 15.0, "prev_close": 12.0, "open": 14.0,
+            "high": 15.5, "low": 13.8, "volume": 5000}
+    out, spot = engine._merge_spot_bar(df, info, today)
+    assert spot == pytest.approx(15.0)
+    assert len(out) == 4                                  # 覆盖今日半根，不新增一行
+    bar = out.iloc[-1]
+    assert [bar["open"], bar["high"], bar["low"], bar["close"]] == [14.0, 15.5, 13.8, 15.0]
+
+
+def test_merge_spot_bar_falls_back_when_ohlc_missing():
+    """盘前/接口缺字段时（open/high/low 为 0）退化为现价，不产生 0 值 K 线。"""
+    today = pd.Timestamp.now().normalize()
+    df = make_df([10.0, 12.0], dates=list(pd.bdate_range("2025-01-01", periods=2)))
+    out, _ = engine._merge_spot_bar(df, {"price": 13.0, "prev_close": 12.0}, today)
+    bar = out.iloc[-1]
+    assert [bar["open"], bar["high"], bar["low"], bar["close"]] == [13.0, 13.0, 13.0, 13.0]
+
+
+def test_merge_spot_bar_applies_qfq_factor_to_all_prices():
+    """除权口径：未复权昨收 24、qfq 昨收 12 → 因子 0.5，OHLC 全部折算。"""
+    today = pd.Timestamp.now().normalize()
+    df = make_df([10.0, 12.0], dates=list(pd.bdate_range("2025-01-01", periods=2)))
+    info = {"price": 30.0, "prev_close": 24.0, "open": 28.0, "high": 31.0, "low": 27.0}
+    out, spot = engine._merge_spot_bar(df, info, today)
+    bar = out.iloc[-1]
+    assert spot == pytest.approx(15.0)
+    assert [round(float(bar[c]), 2) for c in ("open", "high", "low", "close")] == [14.0, 15.5, 13.5, 15.0]
+
+
+# ---------- 一键忽略 ----------
+
+def test_ignore_all_pending_clears_only_pending(seeded_account):
+    """一键忽略：只清 pending，已忽略/已跟随的不受影响。"""
+    db.add_signal("600519", "测试股", "buy", "double_ma", "r", 100.0, 100)
+    db.add_signal("000001", "平安银行", "buy", "macd", "r", 10.0, 100)
+    db.add_signal("000002", "万科A", "sell", "rsi", "r", 10.0, 100)
+    first_id = db.list_signals("pending")[0]["id"]
+    db.set_signal_status(first_id, "ignored")          # 先人工忽略一条
+
+    n = db.ignore_all_pending()
+    assert n == 2                                     # 剩余 2 条 pending 被清
+    assert db.list_signals("pending") == []
+    ignored = [s for s in db.list_signals() if s["status"] == "ignored"]
+    assert len(ignored) == 3
+
+
+def test_api_ignore_all_endpoint(seeded_account):
+    from app.web import app as webapp
+    db.add_signal("600519", "测试股", "buy", "double_ma", "r", 100.0, 100)
+    d = webapp.api_signals_ignore_all()
+    assert d["ok"] and d["ignored"] >= 1
+    assert db.list_signals("pending") == []
+    d2 = webapp.api_signals_ignore_all()
+    assert d2["ignored"] == 0                         # 无待处理时为 0

@@ -41,13 +41,36 @@ def test_buy_rounds_to_100_lot():
 
 
 def test_sell_profitable_round_trip():
-    # 先平后涨：第 5 根买入 10，第 8 根 12 卖出，应盈利且产生完整往返
-    closes = [10.0] * 5 + [12.0] * 5
+    # 第 5 根开盘 10 买入；第 8 根开盘 12 卖出（信号在前一根收盘确认）
+    closes = [10.0] * 6 + [12.0] * 4
     r = run_backtest(make_df(closes), Dummy(buys=(4,), sells=(7,)), capital=100000, code="TEST")
     sides = [t[1] for t in r.trades]
     assert sides == ["buy", "sell"]
+    assert r.trades[0][2] == pytest.approx(10.0 * 1.001)
+    assert r.trades[1][2] == pytest.approx(12.0 * 0.999)
     final = float(r.equity.iloc[-1])
     assert final > 100000  # 上涨卖出应盈利
+
+
+def test_signal_fills_at_next_bar_open_not_same_close():
+    """撮合口径：信号当日收盘确认，次日开盘成交（杜绝收盘价前视）。"""
+    # 第 3 根收盘 10.0，第 4 根开在 10.8（+8%，未触涨停）——成交价必须是 10.8，不能是 10
+    closes = [10.0, 10.0, 10.0, 10.8, 10.8, 10.8]
+    opens = [10.0, 10.0, 10.0, 10.8, 10.8, 10.8]
+    r = run_backtest(make_df(closes, open_=opens), Dummy(buys=(2,)),
+                     capital=100000, code="600000")
+    assert len(r.trades) == 1
+    day, side, exec_price, _sh, _fee = r.trades[0]
+    assert side == "buy"
+    assert day == pd.Timestamp("2025-01-06")          # 第 4 根（第 3 根之后的下一根）
+    assert exec_price == pytest.approx(10.8 * 1.001)  # 开盘价 + 滑点
+
+
+def test_signal_on_last_bar_is_dropped():
+    """最后一根才出信号：没有下一根可成交，不产生交易（不虚构成交）。"""
+    closes = [10.0] * 6
+    r = run_backtest(make_df(closes), Dummy(buys=(5,)), capital=100000, code="600000")
+    assert r.trades == []
 
 
 def test_no_trade_keeps_equity_at_capital():
@@ -60,20 +83,124 @@ def test_no_trade_keeps_equity_at_capital():
     assert float(r.benchmark_equity.iloc[-1]) == pytest.approx(100000 * 13 / 10)
 
 
-def test_t1_blocks_same_day_sell_for_stock():
-    # A 股股票：当日买入当日不卖（即使有卖出信号）
-    closes = [10.0] * 10
-    r = run_backtest(make_df(closes), Dummy(buys=(4,), sells=(4,)), capital=100000, code="600000")
-    sides = [t[1] for t in r.trades]
-    assert sides == ["buy"]  # 同日卖出被 T+1 拦下
+def test_t1_satisfied_by_next_open_fill():
+    """T+1：买入与卖出不可能在同一天成交（次日开盘成交口径天然满足）。
 
-
-def test_etf_can_sell_next_day():
-    # ETF（T+0 类）买卖往返完整执行
+    买入在第 4 根确认、第 5 根开盘成交；第 5 根收盘确认卖出、第 6 根开盘成交。
+    """
     closes = [10.0] * 10
-    r = run_backtest(make_df(closes), Dummy(buys=(4,), sells=(5,)), capital=100000, code="510300")
+    r = run_backtest(make_df(closes), Dummy(buys=(4,), sells=(5,)), capital=100000, code="600000")
     sides = [t[1] for t in r.trades]
     assert sides == ["buy", "sell"]
+    buy_day, sell_day = r.trades[0][0], r.trades[1][0]
+    assert sell_day > buy_day
+
+
+def test_etf_round_trip_same_as_stock():
+    # 日线回测不再做标的级 T+0/T+1 区分：ETF 与股票走同一套撮合口径
+    closes = [10.0] * 10
+    etf = run_backtest(make_df(closes), Dummy(buys=(4,), sells=(5,)), capital=100000, code="510300")
+    stock = run_backtest(make_df(closes), Dummy(buys=(4,), sells=(5,)), capital=100000, code="600000")
+    assert [t[1] for t in etf.trades] == [t[1] for t in stock.trades] == ["buy", "sell"]
+
+
+# ---------- 涨跌停过滤（与实盘闸门 2 同口径） ----------
+
+def test_limit_up_open_blocks_buy():
+    """次日开盘即涨停：买不进，信号作废并计入拦截数。"""
+    closes = [10.0] * 8
+    opens = [10.0, 10.0, 10.0, 10.0, 11.0, 10.0, 10.0, 10.0]   # 第 5 根开在 +10%
+    r = run_backtest(make_df(closes, open_=opens), Dummy(buys=(3,)),
+                     capital=100000, code="600000")
+    assert r.trades == []
+    assert r.blocked["limit_up"] == 1
+
+
+def test_limit_down_open_blocks_sell():
+    """持仓遇次日跌停开盘：卖不出，卖单作废（买入仍成交）。"""
+    closes = [10.0] * 8
+    opens = [10.0, 10.0, 10.0, 10.0, 10.0, 9.0, 10.0, 10.0]    # 第 6 根开在 -10%
+    r = run_backtest(make_df(closes, open_=opens), Dummy(buys=(2,), sells=(4,)),
+                     capital=100000, code="600000")
+    assert [t[1] for t in r.trades] == ["buy"]
+    assert r.blocked["limit_down"] == 1
+
+
+def test_limit_filter_skipped_for_etf():
+    """ETF 不按股票涨跌幅过滤（跨境/债券 ETF 制度不同）。"""
+    closes = [10.0] * 8
+    opens = [10.0, 10.0, 10.0, 10.0, 11.0, 10.0, 10.0, 10.0]
+    r = run_backtest(make_df(closes, open_=opens), Dummy(buys=(3,)),
+                     capital=100000, code="510300")
+    assert [t[1] for t in r.trades] == ["buy"]
+    assert r.blocked["limit_up"] == 0
+
+
+def test_invalid_open_drops_order():
+    """开盘价缺失（停牌/缺口）→ 挂单作废，不顺延到下一日。"""
+    closes = [10.0] * 8
+    opens = [10.0, 10.0, 10.0, 10.0, 0.0, 10.0, 10.0, 10.0]
+    r = run_backtest(make_df(closes, open_=opens), Dummy(buys=(3,)),
+                     capital=100000, code="600000")
+    assert r.trades == []
+    assert r.blocked["no_price"] == 1
+
+
+# ---------- 回合统计：FIFO 配对 + 含费盈亏 ----------
+
+from app.backtest.report import match_rounds, _round_stats
+from datetime import date
+
+
+def _t(d, side, price, shares, fee=0.0):
+    return (d, side, price, shares, fee)
+
+
+def test_rounds_pair_fifo_and_include_fees():
+    """费用进盈亏：10 买 10 卖，价差 2 元但双边各 5 元手续费 → 净亏。"""
+    d1, d2 = date(2025, 1, 2), date(2025, 1, 6)
+    rounds, open_lots = match_rounds([_t(d1, "buy", 10.0, 100, 5.0),
+                                      _t(d2, "sell", 10.02, 100, 5.0)])
+    assert open_lots == []
+    assert len(rounds) == 1
+    assert rounds[0]["pnl"] == pytest.approx(2.0 - 10.0)
+    stats = _round_stats(rounds)
+    assert stats["win_rate"] == 0.0        # 扣费后是亏损，不能算赢
+    assert stats["profit_factor"] == 0.0   # 无盈利回合
+    assert stats["realized_pnl"] == pytest.approx(-8.0)
+
+
+def test_profit_factor_none_when_no_losses():
+    """全部盈利时盈亏比无定义（返回 None，避免 inf 进 JSON）。"""
+    d1, d2 = date(2025, 1, 2), date(2025, 1, 6)
+    rounds, _ = match_rounds([_t(d1, "buy", 10.0, 100), _t(d2, "sell", 12.0, 100)])
+    stats = _round_stats(rounds)
+    assert stats["win_rate"] == 1.0
+    assert stats["profit_factor"] is None
+
+
+def test_grid_multi_lot_pairs_by_lot_not_last_buy():
+    """网格 5 档买入 + 1 次清仓 = 5 个回合（按档计，而非被最后一笔买入覆盖）。"""
+    d = [date(2025, 1, i) for i in range(1, 8)]
+    trades = [_t(d[0], "buy", 100.0, 100),
+              _t(d[1], "buy", 90.0, 100),
+              _t(d[2], "buy", 80.0, 100),
+              _t(d[3], "buy", 70.0, 100),
+              _t(d[4], "buy", 60.0, 100),
+              _t(d[5], "sell", 85.0, 500)]
+    rounds, open_lots = match_rounds(trades)
+    assert len(rounds) == 5
+    assert open_lots == []
+    # 100/90/80 三档赚，70/60 两档亏
+    assert sum(1 for r in rounds if r["pnl"] > 0) == 3
+    assert _round_stats(rounds)["win_rate"] == pytest.approx(3 / 5)
+
+
+def test_open_lots_excluded_from_win_rate():
+    """期末未平仓的批次不计入胜率。"""
+    d1 = date(2025, 1, 2)
+    rounds, open_lots = match_rounds([_t(d1, "buy", 10.0, 100)])
+    assert rounds == [] and len(open_lots) == 1
 
 
 def test_sell_stock_pays_stamp_tax_but_etf_not():

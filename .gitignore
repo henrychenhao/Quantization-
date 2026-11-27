@@ -18,3 +18,5 @@ config.yaml
 .DS_Store
 *.swp
 .idea/
+# 本地工具目录
+.workbuddy/

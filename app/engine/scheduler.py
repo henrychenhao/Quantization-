@@ -1,10 +1,11 @@
 """定时调度：心跳推送 / 尾盘信号扫描 / 收盘数据同步。
 
-三个 job 均前置"交易日判断"（真实交易日历，新浪源，本地缓存 data/trade_dates.txt；
-日历不可用时退化为"非周末"）。启动方式：python main.py schedule（常驻进程）。
+三个 job 均前置"交易日判断"（真实交易日历，实现在 app/trading_calendar.py，
+本地缓存 data/trade_dates.txt；日历不可用时退化为"非周末"）。
+启动方式：python main.py schedule（常驻进程）。
 """
 import os
-from datetime import datetime, time
+from datetime import datetime
 
 from apscheduler.schedulers.blocking import BlockingScheduler
 
@@ -13,48 +14,13 @@ from app.account import core as account
 from app.datasource.akshare_source import AkShareSource
 from app.datasource.kline_store import load_local, refresh
 from app.notify import wecom
+from app.trading_calendar import CALENDAR_CACHE, in_trading_session, is_trade_day  # noqa: F401
 from . import signals as signal_engine
 
 
 def _ensure_notify(cfg: dict) -> None:
     """推送配置初始化（幂等，独立调 job 也能推）。"""
     wecom.init(cfg.get("push", {}))
-
-CALENDAR_CACHE = os.path.join("data", "trade_dates.txt")
-
-
-# ---------- 交易日历 ----------
-
-def refresh_trade_calendar() -> list[str]:
-    """从新浪拉取交易日历并缓存到本地（覆盖未来年份，失败时调用方自行降级）。"""
-    import akshare as ak
-    import pandas as pd
-    df = ak.tool_trade_date_hist_sina()
-    dates = [d.strftime("%Y-%m-%d") for d in pd.to_datetime(df["trade_date"])]
-    os.makedirs(os.path.dirname(CALENDAR_CACHE), exist_ok=True)
-    with open(CALENDAR_CACHE, "w") as f:
-        f.write("\n".join(dates))
-    return dates
-
-
-def is_trade_day(day=None) -> bool:
-    """是否交易日。优先查本地日历缓存，缓存缺失/过期时自动刷新一次。"""
-    day = day or datetime.now()
-    key = day.strftime("%Y-%m-%d")
-    try:
-        with open(CALENDAR_CACHE) as f:
-            dates = {x.strip() for x in f if x.strip()}
-        if key in dates:
-            return True
-        if dates and max(dates) >= key:      # 缓存覆盖当前日期，但当天不在日历 → 非交易日
-            return False
-    except FileNotFoundError:
-        pass
-    try:                                     # 缓存缺失或未覆盖 → 刷新
-        return key in set(refresh_trade_calendar())
-    except Exception:
-        return day.weekday() < 5              # 日历不可用：退化为非周末
-
 
 # ---------- 调度状态（供页面透明化展示） ----------
 
@@ -114,17 +80,62 @@ def job_heartbeat(cfg: dict) -> None:
 
 
 def job_signal_scan(cfg: dict) -> None:
-    """交易日 14:50：尾盘信号扫描（五道校验 → 落库 → 合并推送）。"""
+    """交易日 14:50：尾盘信号扫描（五道校验 → 落库 → 合并推送）。
+
+    用 spot_mode：14:50 时本地日线还停在昨天（17:30 才同步当日 K 线），
+    不取实时价就会"基于昨天收盘判断、却打上今天的标签"。
+    """
     _ensure_notify(cfg)
     if not is_trade_day():
         print("[signal] 非交易日，跳过")
         _write_state("signal", "非交易日跳过")
         return
-    result = signal_engine.run_signals(cfg)
+    result = signal_engine.run_signals(cfg, spot_mode=True)
     print(f"[signal] 标的{result['watch']} 生成{len(result['generated'])} 跳过{len(result['skipped'])}")
+    _print_premium(result)
     for s in result["skipped"]:
         print(f"  - 跳过 {s['code']}: {s['reason']}")
     _write_state("signal", f"生成{len(result['generated'])}条")
+
+
+def _print_premium(result: dict) -> None:
+    """打印本轮溢价闸门状态。跳过扫描时说明原因，避免「以为在过滤其实没过滤」。"""
+    pm = result.get("premium") or {}
+    if pm.get("skipped") or not pm.get("codes"):
+        return
+    if pm.get("available"):
+        print(f"  溢价数据：{len(pm['codes'])} 只 ETF 已校验")
+    else:
+        print(f"  ⚠️ 溢价数据不可用，本轮未过滤溢价：{pm.get('error')}")
+
+
+def job_exit_check(cfg: dict) -> None:
+    """收盘后：按 exit 段规则评估持仓，触发止损线则推送汇总（提醒级不推）。"""
+    from app.engine import exits
+    try:
+        r = exits.evaluate(cfg)
+    except Exception as e:
+        print(f"[exit] 评估失败：{e}")
+        _write_state("exit", f"评估失败：{e}")
+        return
+    n = len(r["items"])
+    _write_state("exit", f"持仓 {r['n_positions']} 只，命中 {n} 条"
+                 + (f"（止损 {r['danger']}）" if r["danger"] else ""))
+    if not r["danger"]:
+        return                      # 只有提醒级（接近止损/趋势走坏）不推送，页面可见
+    try:
+        _ensure_notify(cfg)
+        lines = [f"【持仓退出提示】<font color=\"warning\">{r['danger']} 只已破止损线</font>"]
+        for it in r["items"]:
+            if it["severity"] != "danger":
+                continue
+            top = "；".join(h["text"] for h in it["hits"] if h["severity"] == "danger")
+            lines.append(f"> {it['code']} 浮亏 {it['pnl_pct']:+.1%} · 持有 {it['holding_days']} 天\n"
+                         f"> {top}")
+        lines.append("<font color=\"comment\">按 config.yaml 的 exit 段判定，仅供参考，不构成投资建议</font>")
+        wecom.push("持仓退出提示", "\n".join(lines))
+    except Exception as e:
+        print(f"[exit] 推送失败：{e}")
 
 
 def job_data_sync(cfg: dict) -> None:
@@ -173,6 +184,7 @@ def job_data_sync(cfg: dict) -> None:
         backup_data(cfg)
     except Exception as e:
         print(f"[sync] 数据备份失败: {e}")
+    job_exit_check(cfg)          # K 线刷新完之后再评估持仓退出，用当天收盘价
     _write_state("sync", f"K线刷新 {ok} 只" +
                  (f"（失败：{'、'.join(failed)}）" if failed else "") + " / 质量结算 / 备份完成")
 
@@ -182,15 +194,11 @@ def job_intraday(cfg: dict) -> None:
 
     只在交易时段内执行（09:30-11:30 / 13:00-15:00），非时段静默返回。
     """
-    if not is_trade_day():
-        return
-    now = datetime.now().time()
-    am = time(9, 30) <= now <= time(11, 30)
-    pm = time(13, 0) <= now <= time(15, 0)
-    if not (am or pm):
+    if not in_trading_session():
         return
     result = signal_engine.run_signals(cfg, spot_mode=True)
     print(f"[intraday] 标的{result['watch']} 生成{len(result['generated'])} 跳过{len(result['skipped'])}")
+    _print_premium(result)
     _write_state("intraday", f"生成{len(result['generated'])}条")
 
 

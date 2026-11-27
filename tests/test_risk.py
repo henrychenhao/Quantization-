@@ -20,7 +20,7 @@ _KLINE = make_df([100.0] * 25 + [108.0])
 
 @pytest.fixture(autouse=True)
 def stub_network(monkeypatch):
-    monkeypatch.setattr(engine, "get_or_fetch", lambda code, source, d: _KLINE)
+    monkeypatch.setattr(engine, "get_or_fetch", lambda *a, **k: _KLINE)
     monkeypatch.setattr(engine.wecom, "push", lambda *a, **k: "mock")
     monkeypatch.setattr(engine.wecom, "init", lambda *a, **k: None)
 

@@ -8,6 +8,14 @@ import os
 import pandas as pd
 
 
+class StaleDataError(RuntimeError):
+    """本地缓存与数据源都没能提供所需最新交易日的数据。
+
+    与「无数据」区分开：无数据可以跳过，过期数据必须显式失败——
+    拿三天前的 K 线算出来的信号，比没有信号更危险。
+    """
+
+
 def _path(code: str, kline_dir: str) -> str:
     return os.path.join(kline_dir, f"{code}.parquet")
 
@@ -30,8 +38,13 @@ def save(code: str, df: pd.DataFrame, kline_dir: str) -> str:
     return p
 
 
-def covers(df: pd.DataFrame, start: str | None, end: str | None) -> bool:
-    """本地数据是否已覆盖 [start, end] 区间。"""
+def covers(df: pd.DataFrame, start: str | None, end: str | None,
+           min_last: pd.Timestamp | str | None = None) -> bool:
+    """本地数据是否已覆盖 [start, end] 区间，且最新一根不早于 min_last。
+
+    `min_last` 是**新鲜度**要求（通常传上一个交易日）：只给区间不给新鲜度时，
+    `covers(local, None, None)` 恒为真，正是历史上"永远吃旧缓存"的根因。
+    """
     if df is None or df.empty:
         return False
     lo, hi = df.index.min(), df.index.max()
@@ -39,14 +52,22 @@ def covers(df: pd.DataFrame, start: str | None, end: str | None) -> bool:
         return False
     if end and hi < pd.Timestamp(end):
         return False
+    if min_last is not None and hi < pd.Timestamp(min_last):
+        return False
     return True
 
 
 def get_or_fetch(code: str, source, kline_dir: str,
-                 start: str | None = None, end: str | None = None) -> pd.DataFrame:
-    """优先复用本地 K 线；不足则拉取全量历史并保存，再按区间切片。"""
+                 start: str | None = None, end: str | None = None,
+                 min_last: pd.Timestamp | str | None = None) -> pd.DataFrame:
+    """优先复用本地 K 线；不足（含过期）则拉取全量历史并保存，再按区间切片。
+
+    min_last：要求最新一根 K 线不早于该日期。给定时若本地过期会强制补拉一次，
+    补拉后仍不满足则抛 StaleDataError（停牌/数据源滞后都走这条路径，调用方
+    应跳过该标的而不是拿旧数据出信号）。
+    """
     local = load_local(code, kline_dir)
-    if covers(local, start, end):
+    if covers(local, start, end, min_last):
         df = local
     else:
         df = source.get_daily(code)          # 全量历史
@@ -56,6 +77,10 @@ def get_or_fetch(code: str, source, kline_dir: str,
         df = df[df.index >= start]
     if end:
         df = df[df.index <= end]
+    if min_last is not None and not df.empty and df.index.max() < pd.Timestamp(min_last):
+        raise StaleDataError(
+            f"{code} 最新 K 线 {df.index.max():%Y-%m-%d} 早于应有交易日 "
+            f"{pd.Timestamp(min_last):%Y-%m-%d}（停牌或数据源滞后）")
     return df
 
 
