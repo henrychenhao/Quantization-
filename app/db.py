@@ -241,14 +241,15 @@ def signal_frequency(days: int = 30) -> list[sqlite3.Row]:
 
 
 def duplicate_today(code: str, strategy: str) -> bool:
-    """同一标的 × 同一策略当日是否已有信号（去重闸门）。
+    """同一标的 × 同一策略当日是否仍有「未处理」信号（去重闸门）。
 
-    包含「已忽略」的信号：用户当天忽略后不再重复推送（忽略即当日安静），
-    避免同一触发条件在盘中轮询/尾盘扫描中被反复打扰。
+    只挡 pending：同一条信号未处理时不重复生成（防盘中轮询刷屏）；
+    已忽略/已跟随的信号不阻止当日再次生成——忽略只代表「这次先不做」，
+    若盘中条件仍满足，再次扫描可重新提醒。
     """
     with db() as conn:
         row = conn.execute(
-            "SELECT 1 FROM signal WHERE code=? AND strategy=? "
+            "SELECT 1 FROM signal WHERE code=? AND strategy=? AND status='pending' "
             "AND date(created_at)=date('now','localtime') LIMIT 1",
             (code, strategy),
         ).fetchone()

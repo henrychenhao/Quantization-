@@ -194,15 +194,18 @@ def test_spot_mode_suspended_price_skipped(seeded_account, monkeypatch):
     assert any("实时价" in s["reason"] for s in r["skipped"])
     assert db.list_signals() == []
 
-def test_gate_dedup_ignored_counts(seeded_account):
-    """忽略即当日安静：被忽略的信号当天不再重复生成/推送。"""
+def test_gate_dedup_ignored_allows_regenerate(seeded_account):
+    """忽略后当日可再次生成：去重只挡未处理的 pending 信号。"""
     _seed_watchlist()
     r1 = engine.run_signals(CFG, dry_run=False)
     assert len(r1["generated"]) == 1
     db.set_signal_status(r1["generated"][0]["id"], "ignored")
     r2 = engine.run_signals(CFG, dry_run=False)
-    assert r2["generated"] == []
-    assert any("当日已推送过" in s["reason"] for s in r2["skipped"])
+    assert len(r2["generated"]) == 1                  # 忽略后重新提醒
+    # 新信号未处理时，再扫描不重复生成
+    r3 = engine.run_signals(CFG, dry_run=False)
+    assert r3["generated"] == []
+    assert any("当日已推送过" in s["reason"] for s in r3["skipped"])
 
 
 # ---------- 信号过期（3 个交易日未跟随自动归档） ----------
