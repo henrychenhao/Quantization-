@@ -65,6 +65,12 @@
         <span class="unit">元</span>
       </div>
     </div>
+    <div class="field">
+      <label>验证强度</label>
+      <label style="display:flex;gap:8px;align-items:center;font-size:13px;color:var(--text-2)">
+        <input type="checkbox" id="deep"> 深度验证（滚动样本外 / MC / PBO / DSR，较慢）
+      </label>
+    </div>
   </div>
   <div class="bt-strategies">
     <div class="field">
@@ -117,12 +123,13 @@ function run() {
   const strategies = [...document.querySelectorAll("#strategies input:checked")].map(i => i.value);
   if (!strategies.length) { toast("至少选择一个策略", "err"); return; }
   const { start, end } = rangeDates(setRange);
+  const deep = document.getElementById("deep").checked;
 
   const btn = document.getElementById("run");
   btn.disabled = true;
   btn.innerHTML = '<span class="spinner"></span> 回测中…';
 
-  api("/api/backtest", "POST", { code, strategies, start, end, capital })
+  api("/api/backtest", "POST", { code, strategies, start, end, capital, deep })
     .then(d => render(d, capital, code))
     .catch(e => toast(e.message, "err"))
     .finally(() => {
@@ -190,6 +197,45 @@ function render(d, capital, code) {
     </tr>`;
   }).join("");
 
+  const hasValidation = d.rows.some(r => r.validation && !r.validation.error);
+  const validationRows = hasValidation ? d.rows.map(r => {
+    const v = r.validation;
+    if (!v || v.error) return `<tr><td><strong>${r.name}</strong></td><td colspan="7" class="muted">${v?.error || '未运行'}</td></tr>`;
+    const wf = v.rolling_walk_forward, mc = v.monte_carlo, sens = v.sensitivity;
+    const pbo = v.cscv_pbo, dsr = v.dsr || {};
+    const vcls = v.verdict === "通过" ? "g-ok" : "g-bad";
+    return `<tr>
+      <td><strong>${r.name}</strong><div class="grade-note">试过 ${r.trial_count || 1} 次</div></td>
+      <td><span class="grade ${vcls}">${v.verdict}</span>${v.failed?.length ? `<div class="grade-note">${v.failed.join(" · ")}</div>` : ""}</td>
+      <td class="num">${wf ? `${wf.n_folds}折 / ${fmtPct(wf.oos.total_return)} / 夏普${fmtNum(wf.oos.sharpe)}` : '—'}</td>
+      <td class="num">${wf ? (wf.all_params_stable ? '稳定' : '跳变') : '—'}</td>
+      <td class="num neg">${mc ? `${fmtPct(mc.mdd_p05, false)} / 亏${(mc.prob_loss * 100).toFixed(0)}%` : '—'}</td>
+      <td class="num">${sens ? `${(sens.degraded_ratio * 100).toFixed(0)}%` : '—'}</td>
+      <td class="num ${pbo && pbo.pass ? 'pos' : 'neg'}">${pbo ? pbo.pbo.toFixed(2) : '—'}</td>
+      <td class="num ${dsr.pass ? 'pos' : 'neg'}">${dsr.dsr !== undefined ? dsr.dsr.toFixed(2) : '—'}<span class="muted" style="font-size:11px"> / N=${dsr.n_trials || 1}</span></td>
+    </tr>`;
+  }).join("") : "";
+  const validationCard = hasValidation ? `
+    <div class="card">
+      <div class="card-head">
+        <h2>四把锁 · 深度验证</h2>
+        <span class="hint">未通过是正常结果——它意味着「尚不能证明策略有效」，省下的是真金白银</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr>
+            <th>策略</th><th>放行结论</th><th>滚动样本外(折数/收益/夏普)</th><th>参数稳定</th>
+            <th>MC回撤5%分位</th><th>参数坍塌比例</th><th>PBO</th><th>DSR</th>
+          </tr></thead>
+          <tbody>${validationRows}</tbody>
+        </table>
+      </div>
+      <div style="padding:10px 4px 2px;font-size:11.5px;color:var(--text-3)">
+        PBO&lt;0.2 且 DSR&gt;0.95 才放行 · 滚动样本外每折只在训练段选参 ·
+        试验台账记录每次回测，DSR 的分母由台账有效试验数给出
+      </div>
+    </div>` : "";
+
   const gradeLegend = `
     <div style="padding:10px 4px 2px;font-size:11.5px;color:var(--text-3)">
       评级规则：<span class="grade g-reco">推荐</span> 收益≥15% + 夏普≥0.5 + 交易≥5笔 + 回撤≤35% ·
@@ -218,6 +264,7 @@ function render(d, capital, code) {
       </div>
       ${gradeLegend}
     </div>
+    ${validationCard}
     <div class="card">
       <div class="card-head">
         <h2>样本外验证 <span class="tag" style="margin-left:6px">walk-forward 70/30</span></h2>

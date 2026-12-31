@@ -185,6 +185,21 @@ def job_data_sync(cfg: dict) -> None:
     except Exception as e:
         print(f"[sync] 数据备份失败: {e}")
     job_exit_check(cfg)          # K 线刷新完之后再评估持仓退出，用当天收盘价
+    try:
+        from app.engine import reconcile
+        rec = reconcile.daily_reconcile(cfg)
+        print(f"[sync] 券商对账: {rec['status']}" +
+              (f" 差异 {rec['diff_pct']*100:.2f}%" if rec.get("diff_pct") else ""))
+    except Exception as e:
+        print(f"[sync] 券商对账失败: {e}")
+    try:
+        from app.engine import kill_switch
+        if cfg.get("risk", {}).get("kill_switch_auto", False):
+            risk = kill_switch.evaluate_risk(cfg)
+            print(f"[sync] 风控评估: 当日 {risk['day_drawdown']*100:.2f}% / "
+                  f"峰值 {risk['peak_drawdown']*100:.2f}% → {risk['state']}")
+    except Exception as e:
+        print(f"[sync] 风控评估失败: {e}")
     _write_state("sync", f"K线刷新 {ok} 只" +
                  (f"（失败：{'、'.join(failed)}）" if failed else "") + " / 质量结算 / 备份完成")
 

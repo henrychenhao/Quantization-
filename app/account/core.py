@@ -16,6 +16,7 @@ from collections import defaultdict
 import pandas as pd
 
 from app import db
+from app.engine import signal_state
 
 
 def _field(row, key, default=None):
@@ -50,6 +51,10 @@ def _derive(rows) -> tuple[dict, float]:
     口径——除息日股价会等比下调，不摊薄就会凭空显示一笔浮亏，网格的止盈线
     也会被抬高。分红不是卖出，因此不产生持仓变动、不受 T+1 约束。
 
+    现金校准行（side='cash_adjust'，price=调整金额）：只改现金，不动持仓。
+    快照校准后券商现金与流水推导值会有差额，用这一行对齐，保证后续任何
+    manual_trade / follow_signal / update_trade 的全量重算都不会冲掉校准值。
+
     注意：移动加权依赖成交先后顺序，这里显式按（真实建仓日 / 成交时间, id）
     升序推导——db.list_trades() 是倒序返回的，直接用会把卖出当成买入之前发生。
     """
@@ -75,6 +80,12 @@ def _derive(rows) -> tuple[dict, float]:
             a["cost"] = max(0.0, a["cost"] - net)      # 摊薄，最多减到 0
             a["fees"] += t["fee"]
             cash += net
+        elif t["side"] == "cash_adjust":
+            # 现金校准行：只改现金，不动持仓与成本。快照校准时券商现金与
+            # 流水推导值会有差额（历史 adjust/补记行不动现金），用这一行
+            # 把推导值对齐到券商实际现金，避免后续 manual_trade / follow_signal
+            # 全量重算时把校准过的现金冲掉。price 为调整金额（可正可负）。
+            cash += t["price"]
         else:
             # 卖出：先取卖出前的移动均价（含费摊入），再等比例冲减成本
             avg = a["cost"] / a["shares"] if a["shares"] > 0 else t["price"]
@@ -138,8 +149,48 @@ def cash() -> float:
     return db.get_cash()
 
 
-def follow_signal(sid: int, price: float, shares: int, fee: float = 0.0, note: str = "") -> dict:
-    """记账：按信号回填成交流水，重算现金与信号状态。返回摘要。"""
+def danger_buy_reason(code: str, cfg: dict | None = None) -> str | None:
+    """闸门 6 的手动跟随版：持仓已触发 danger 时返回禁买原因，None 表示放行。
+
+    信号引擎只拦「扫描时新生成」的买入；存量 NEW 信号若允许跟随，等于绕过闸门。
+    数据缺失时 fail-open（与引擎口径一致），不因行情异常阻断记账。
+    cfg 可注入，便于测试与 CLI 复用；缺省读 config.yaml。
+    """
+    try:
+        if cfg is None:
+            from app.config import load_config
+            cfg = load_config()
+        if not (cfg.get("exit") or {}).get("block_danger_buy", True):
+            return None
+        pos = position_of(code)
+        if not pos or int(pos.get("shares", 0) or 0) <= 0:
+            return None
+        from app.datasource.kline_store import load_local
+        from app.engine import exits
+        kline_dir = (cfg.get("data") or {}).get("kline_dir", "data/kline")
+        df = load_local(code, kline_dir)
+        if df is None or df.empty:
+            return None
+        ex = exits.evaluate_one(code, pos, df, exits.rules_of(cfg))
+        if ex and ex.get("severity") == "danger":
+            hits = "；".join(h["text"] for h in ex.get("hits", [])
+                             if h.get("severity") == "danger")
+            return f"闸门6：{code} 持仓已触发退出纪律（{hits}），禁止按买入信号跟随"
+        return None
+    except Exception:                                   # noqa: BLE001
+        return None
+
+
+def follow_signal(sid: int, price: float, shares: int, fee: float = 0.0,
+                  note: str = "", cfg: dict | None = None,
+                  plan: dict | None = None, override_reason: str = "") -> dict:
+    """记账：按信号回填成交流水，重算现金与信号状态。返回摘要。
+
+    买入路径除了 danger 闸门（闸门6），还要过「买入前四道硬闸门」的位置闸与
+    现金闸（时点闸管的是人手下单，信号由调度器 14:50 生成，不适用；计划闸
+    只在调用方显式给了 plan 时才校验）。闸门不通过即拒记，除非给出
+    override_reason——绕过必须留痕，否则账本会变成「只有成交没有决策」。
+    """
     sig = db.get_signal(sid)
     if sig is None:
         raise ValueError("信号不存在")
@@ -148,9 +199,24 @@ def follow_signal(sid: int, price: float, shares: int, fee: float = 0.0, note: s
 
     cash_now = db.get_cash()
     amount = price * shares
+    gate = None
     if sig["side"] == "buy":
+        blocked = danger_buy_reason(sig["code"], cfg)
+        if blocked:
+            raise ValueError(blocked)
         if amount + fee > cash_now:
             raise ValueError(f"现金不足：需要 ¥{amount + fee:,.0f}，可用 ¥{cash_now:,.0f}")
+
+        from app.engine import buy_gate
+        picked = ("run5", "plan", "cash") if plan else ("run5", "cash")
+        gate = buy_gate.evaluate(sig["code"], price, shares, plan=plan, cfg=cfg,
+                                 live=False, fee=fee, only=picked)
+        if not gate["passed"]:
+            if not (override_reason or "").strip():
+                buy_gate.log_result(gate, "follow_signal", "拦截：未跟随")
+                raise ValueError("买入闸门未通过 —— " + "；".join(gate["reasons"]))
+            gate = {**gate, "verdict": "OVERRIDE", "passed": True}
+            buy_gate.log_result(gate, "follow_signal", f"强制跟随：{override_reason}")
     else:
         pos = position_of(sig["code"])
         if pos is None or pos["shares"] < shares:
@@ -159,17 +225,29 @@ def follow_signal(sid: int, price: float, shares: int, fee: float = 0.0, note: s
     db.add_trade(sid, sig["code"], sig["side"], price, shares, fee, note=note)
     _, new_cash = _derive(db.list_trades())
     db.set_cash(new_cash)
-    db.set_signal_status(sid, "followed")
-    return {"code": sig["code"], "side": sig["side"], "shares": shares, "price": price,
-            "fee": fee, "amount": round(amount, 2)}
+    # 状态机：NEW/PUSHED → ACK → FILLED（补 ACK 保证四时间戳完整）
+    if signal_state.state_of(sid) in ("NEW", "PUSHED"):
+        signal_state.ack(sid, "user")
+    signal_state.fill(sid, "user")
+    out = {"code": sig["code"], "side": sig["side"], "shares": shares, "price": price,
+           "fee": fee, "amount": round(amount, 2)}
+    if gate is not None:
+        out["gate"] = {"verdict": gate["verdict"], "reasons": gate["reasons"]}
+    return out
 
 
 def manual_trade(code: str, side: str, price: float, shares: int,
-                 fee: float = 0.0, note: str = "") -> dict:
+                 fee: float = 0.0, note: str = "", *,
+                 plan: dict | None = None, cfg: dict | None = None,
+                 gate: bool = False, override_reason: str = "",
+                 now=None) -> dict:
     """手动记账：不依赖信号直接记一笔成交（吸收自同类平台）。
 
     适用：手动抄底/止盈等系统信号之外的操作；note 建议注明决策依据，
     便于日后回溯。校验与信号记账同口径：买入需现金覆盖、卖出需持仓足够。
+
+    gate=True 时先跑「买入前四道硬闸门」（位置/时点/计划/现金），不通过即拒记；
+    确实要记（例如券商已经成交）必须给 override_reason，结论按 OVERRIDE 留痕。
     """
     if not code or not code.strip():
         raise ValueError("代码不能为空")
@@ -181,6 +259,20 @@ def manual_trade(code: str, side: str, price: float, shares: int,
         raise ValueError("费用不能为负")
 
     code = code.strip()
+    gate_res = None
+    if side == "buy" and gate:
+        from app.engine import buy_gate
+        gate_res = buy_gate.evaluate(code, price, shares, plan=plan, cfg=cfg,
+                                     live=True, fee=fee, now=now)
+        if not gate_res["passed"]:
+            if not (override_reason or "").strip():
+                buy_gate.log_result(gate_res, "manual_trade", "拦截：未记账")
+                raise ValueError("买入闸门未通过 —— " + "；".join(gate_res["reasons"]))
+            gate_res = {**gate_res, "verdict": "OVERRIDE", "passed": True}
+            buy_gate.log_result(gate_res, "manual_trade", f"强制记账：{override_reason}")
+        else:
+            buy_gate.log_result(gate_res, "manual_trade", note or "手动买入")
+
     cash_now = db.get_cash()
     amount = price * shares
     if side == "buy" and amount + fee > cash_now:
@@ -194,8 +286,12 @@ def manual_trade(code: str, side: str, price: float, shares: int,
     db.add_trade(None, code, side, price, shares, fee, note=note or "手动记账")
     _, new_cash = _derive(db.list_trades())
     db.set_cash(new_cash)
-    return {"code": code, "side": side, "price": price, "shares": shares,
-            "fee": fee, "amount": round(amount, 2), "cash": round(new_cash, 2)}
+    out = {"code": code, "side": side, "price": price, "shares": shares,
+           "fee": fee, "amount": round(amount, 2), "cash": round(new_cash, 2)}
+    if gate_res is not None:
+        out["gate"] = {"verdict": gate_res["verdict"], "reasons": gate_res["reasons"],
+                       "metrics": gate_res.get("metrics", {})}
+    return out
 
 
 def add_dividend(code: str, per_share: float, shares: int | None = None,
@@ -269,7 +365,7 @@ def update_trade(tid: int, price: float, shares: int, fee: float, note: str | No
     # 逐标的净持仓不得为负（_derive 会丢弃负持仓，需单独检查）；分红不改股数
     net: dict[str, float] = defaultdict(float)
     for r in rows:
-        if r["side"] in ("dividend", "adjust"):
+        if r["side"] in ("dividend", "adjust", "cash_adjust"):
             continue
         net[r["code"]] += r["shares"] if r["side"] == "buy" else -r["shares"]
     if any(v < -1e-6 for v in net.values()):

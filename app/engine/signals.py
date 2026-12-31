@@ -12,17 +12,22 @@
                   同一标的的多个策略是备选，只按其中最大一笔占用。
 4. 去重校验    —— 同一标的×同一策略当日仅一条未决信号
 5. 组合级风控  —— 买入信号校验总仓位/单标的/现金预留上限（config.yaml risk 段，0=不限）
+6. 退出纪律禁买 —— 退出引擎判 danger 的持仓不得同时生成买入信号（exit.block_danger_buy，
+                  默认开启）；卖出信号不受限。避免"该走"与"补仓"同时推送的自相矛盾。
 
 产出：信号入库 + 企微推送 + 推送日志。此模块不自动下单。
 """
+import hashlib
 import json
+from datetime import datetime
 
 import pandas as pd
 
 from app import db
 from app.account import core as account
+from app.engine import exits, kill_switch, signal_state
 from app.backtest.engine import Fees
-from app.datasource.akshare_source import AkShareSource
+from app.datasource.akshare_source import AkShareSource, EastMoneySource
 from app.datasource import etf_premium
 from app.datasource.base import is_etf
 from app.datasource.kline_store import StaleDataError, get_or_fetch, load_local
@@ -216,6 +221,20 @@ def run_signals(cfg: dict, dry_run: bool = False, spot_mode: bool = False) -> di
     盘中轮询都必须用它，否则判断基于昨天的 K 线却标成今天的信号。
     返回 {generated: [...], skipped: [...], codes: n}
     """
+    # 熔断闸门（批次3）：PAUSE 停新信号，HALT 连推送也停；独立于策略逻辑。
+    ks = kill_switch.state()
+    if ks["level"] != "NORMAL":
+        return {"generated": [], "skipped": [{"code": "—",
+                "reason": f"熔断 {ks['level']}：{ks['reason'] or '人工拉闸'}"}],
+                "watch": 0, "kill_switch": ks}
+    if cfg.get("risk", {}).get("kill_switch_auto", False):
+        risk = kill_switch.evaluate_risk(cfg)
+        if risk["triggered"]:
+            ks = kill_switch.state()
+            return {"generated": [], "skipped": [{"code": "—",
+                    "reason": f"日损熔断：{'；'.join(risk['triggered'])}"}],
+                    "watch": 0, "kill_switch": ks, "risk": risk}
+
     items = [w for w in db.list_watchlist() if w["quant_enabled"]]
     fees = Fees(**cfg.get("fees", {}))
     kline_dir = cfg["data"]["kline_dir"]
@@ -242,6 +261,7 @@ def run_signals(cfg: dict, dry_run: bool = False, spot_mode: bool = False) -> di
 
     # 缓存新鲜度基线：盘中/尾盘最多只可能有到上一个交易日的数据
     min_last = prev_trade_day()
+    exit_rules = exits.rules_of(cfg)   # 闸门6：退出纪律判据（整个扫描期口径一致）
 
     for w in items:
         code, name = w["code"], w["name"] or w["code"]
@@ -254,7 +274,8 @@ def run_signals(cfg: dict, dry_run: bool = False, spot_mode: bool = False) -> di
             continue
 
         try:
-            df = get_or_fetch(code, source, kline_dir, min_last=min_last)
+            df = get_or_fetch(code, source, kline_dir, min_last=min_last,
+                              fallback=EastMoneySource())
         except StaleDataError as e:
             skipped.append({"code": code, "reason": f"K线过期：{e}"})
             continue
@@ -297,6 +318,18 @@ def run_signals(cfg: dict, dry_run: bool = False, spot_mode: bool = False) -> di
             prev_close = float(df["close"].iloc[-2])
 
         pos = account.position_of(code)
+        # 闸门6：退出纪律禁买。退出引擎判 danger 的持仓（破止损/绑定策略给卖等），
+        # 不得同时生成买入信号——否则"该走"和"补仓"会同时推送，等于自动化越跌越买。
+        # 仅约束买入；卖出信号照常放行。引擎异常时失败开放，不阻断入场。
+        danger_note = ""
+        if pos and pos["shares"] > 0 and cfg.get("exit", {}).get("block_danger_buy", True):
+            try:
+                _ex = exits.evaluate_one(code, pos, df, exit_rules)
+                if _ex and _ex["severity"] == "danger":
+                    danger_note = "; ".join(h["text"] for h in _ex["hits"]
+                                            if h["severity"] == "danger")
+            except Exception:
+                danger_note = ""
         ctx = {
             "cash": available_cash(code),     # 扣除本轮已生成买入信号占用后的可用现金
             "shares": float(pos["shares"]) if pos else 0.0,
@@ -324,6 +357,10 @@ def run_signals(cfg: dict, dry_run: bool = False, spot_mode: bool = False) -> di
                 continue
 
             reason = strategy.explain(sdf, i, side)
+            # 闸门6：退出纪律禁买——danger 持仓禁止加仓，卖出信号不受限
+            if side == "buy" and danger_note:
+                skipped.append({"code": code, "reason": f"{sc} 退出纪律禁买：{danger_note}（{reason}）"})
+                continue
             # 闸门2：涨跌停/停牌过滤（涨停买不进、跌停卖不出，信号无意义）
             # 用未复权原始价比较：盘中的 price 已折算成前复权口径，混着比会误判
             limit_price = float(spot_info["price"]) if spot_info else price
@@ -375,21 +412,27 @@ def run_signals(cfg: dict, dry_run: bool = False, spot_mode: bool = False) -> di
                 fee_est = max(amount * fees.commission, fees.min_commission)
                 reserved[code] = max(reserved.get(code, 0.0), amount + fee_est)
 
-            if dry_run:
-                generated.append({"code": code, "side": side, "strategy": sc,
-                                  "reason": reason, "price": price, "shares": shares,
-                                  "amount": amount, "cash": avail if side == "buy" else None})
+            # 幂等 ID：同一标的×策略×交易日×原因只生成一次；dry-run 也落库，
+            # 这样模拟盘与实盘走完全相同的信号链路，只是不推送（状态机禁 PUSHED）。
+            today = datetime.now().strftime("%Y-%m-%d")
+            digest = hashlib.sha1(reason.encode("utf-8")).hexdigest()[:8]
+            uid = f"{today}-{code}-{sc}-{side}-{digest}"
+            sid = db.add_signal_unique(code, name, side, sc, reason, price, shares,
+                                       uid, dryrun=bool(dry_run))
+            if sid is None:
+                skipped.append({"code": code, "reason": f"{sc} 幂等去重：同策略同原因今日已生成"})
                 continue
-
-            sid = db.add_signal(code, name, side, sc, reason, price, shares)
-            generated.append({"id": sid, "code": code, "name": name, "side": side,
-                              "strategy": sc, "strategy_name": strategy.name,
+            generated.append({"id": sid, "uid": uid, "code": code, "name": name,
+                              "side": side, "strategy": sc, "strategy_name": strategy.name,
                               "reason": reason, "price": price, "shares": shares,
-                              "amount": amount,
+                              "amount": amount, "dryrun": bool(dry_run),
                               "cash": avail if side == "buy" else None})
 
     # 推送：同标的同向多策略合并成一条（防刷屏；各策略建议量独立展示）
-    if not dry_run and generated:
+    if not dry_run and generated and not kill_switch.can_push():
+        for g in generated:
+            g["push"] = "blocked_by_kill_switch"
+    elif not dry_run and generated:
         remain = available_cash()          # 本轮全部买入信号执行后的可用现金
         groups: dict[tuple, list] = {}
         for g in generated:
@@ -403,8 +446,11 @@ def run_signals(cfg: dict, dry_run: bool = False, spot_mode: bool = False) -> di
                 cash=remain if side == "buy" else None,
                 extra_note=_premium_push_note(code, side, prem_status))
             status = wecom.push(f"交易信号 {code}", content)
+            signal_state.mark_pushed([it["id"] for it in items],
+                                     reason=f"推送状态 {status}")
             for it in items:
                 it["push"] = status
+                it["state"] = signal_state.state_of(it["id"])
 
     return {"generated": generated, "skipped": skipped,
             "watch": len(items), "cash": account.cash(),

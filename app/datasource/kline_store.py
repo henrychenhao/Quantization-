@@ -57,9 +57,23 @@ def covers(df: pd.DataFrame, start: str | None, end: str | None,
     return True
 
 
+def _log_fallback(code: str, primary: str, backup: str, err: str) -> None:
+    """数据源切换写日志：诊断「信号为何变了」时第一手证据。"""
+    from datetime import datetime
+    path = os.path.join("logs", "datasource_fallback.log")
+    try:
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(f"{datetime.now():%Y-%m-%d %H:%M:%S} {code} "
+                    f"{primary} -> {backup}: {err[:160]}\n")
+    except OSError:
+        pass
+
+
 def get_or_fetch(code: str, source, kline_dir: str,
                  start: str | None = None, end: str | None = None,
-                 min_last: pd.Timestamp | str | None = None) -> pd.DataFrame:
+                 min_last: pd.Timestamp | str | None = None,
+                 fallback=None) -> pd.DataFrame:
     """优先复用本地 K 线；不足（含过期）则拉取全量历史并保存，再按区间切片。
 
     min_last：要求最新一根 K 线不早于该日期。给定时若本地过期会强制补拉一次，
@@ -70,7 +84,13 @@ def get_or_fetch(code: str, source, kline_dir: str,
     if covers(local, start, end, min_last):
         df = local
     else:
-        df = source.get_daily(code)          # 全量历史
+        try:
+            df = source.get_daily(code)      # 全量历史（主源）
+        except Exception as e:
+            if fallback is None:
+                raise
+            _log_fallback(code, type(source).__name__, type(fallback).__name__, str(e))
+            df = fallback.get_daily(code)    # 备源：新浪挂了切东财，切换写日志
         if not df.empty:
             save(code, df, kline_dir)
     if start:

@@ -1,0 +1,320 @@
+{% extends "base.html" %}
+{% block title %}市场节点记忆 · 量化终端{% endblock %}
+{% block content %}
+<script src="/static/echarts.min.js"></script>
+<style>
+  .kpi-row{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin-bottom:20px}
+  .kpi{border:1px solid var(--line);border-radius:var(--radius);background:var(--card);
+       padding:15px 17px;box-shadow:var(--shadow)}
+  .kpi .k{font-size:12px;color:var(--text-3);display:flex;justify-content:space-between}
+  .kpi .v{font-family:var(--mono);font-size:23px;font-weight:700;margin-top:5px;letter-spacing:-.3px}
+  .kpi .d{font-size:11.5px;color:var(--text-2);margin-top:3px}
+
+  .reg-layout{display:grid;grid-template-columns:300px 1fr;gap:20px;align-items:start}
+  @media (max-width:1020px){.reg-layout{grid-template-columns:1fr}.kpi-row{grid-template-columns:repeat(2,1fr)}}
+
+  .ev-item{border:1px solid var(--line);border-radius:11px;padding:11px 13px;margin-bottom:9px;
+           cursor:pointer;transition:all .15s;background:#FBFCFE}
+  .ev-item:hover{border-color:#C9D8FF;background:#F6F9FF}
+  .ev-item.on{border-color:var(--brand);background:var(--brand-soft);box-shadow:0 0 0 1px var(--brand) inset}
+  .ev-date{font-family:var(--mono);font-size:12px;color:var(--text-3)}
+  .ev-lab{font-size:13px;font-weight:600;margin-top:3px;line-height:1.5}
+  .ev-meta{font-size:11.5px;color:var(--text-3);margin-top:5px}
+
+  .badge{display:inline-block;font-size:10.5px;padding:1px 8px;border-radius:99px;font-weight:600}
+  .badge.top{background:#FDECEC;color:#C0343A}
+  .badge.bottom{background:#E6F7F4;color:#0B7F63}
+  .badge.policy{background:var(--brand-soft);color:var(--brand-dark)}
+  .ev-cycle{font-size:10.5px;padding:1px 7px;border-radius:99px;background:var(--line-2);
+    color:var(--text-3);margin-left:4px}
+  .ev-grade{float:right;font-family:var(--mono);font-size:10.5px;font-weight:700;
+    padding:1px 6px;border-radius:5px;color:#fff}
+  .ev-grade.g-A{background:#0B7F63}
+  .ev-grade.g-B{background:#B78103}
+  .ev-grade.g-C{background:#9AA4B2}
+
+  .layer{display:grid;grid-template-columns:56px 1fr;gap:12px;padding:10px 0;border-bottom:1px dashed var(--line-2)}
+  .layer:last-child{border-bottom:none}
+  .layer-k{font-size:11.5px;font-weight:700;color:var(--brand-dark);background:var(--brand-soft);
+           border-radius:6px;text-align:center;padding:3px 0;height:22px}
+  .layer-v{font-size:12.8px;color:var(--text-2);line-height:1.72}
+
+  .rule{display:flex;gap:9px;padding:8px 0;font-size:12.8px;color:var(--text-2);line-height:1.7}
+  .rule i{flex:none;width:5px;height:5px;border-radius:50%;background:var(--brand);margin-top:8px}
+
+  .mini-table{width:100%;border-collapse:collapse;font-size:12.5px}
+  .mini-table th{text-align:left;font-weight:600;color:var(--text-3);font-size:11.5px;
+                 padding:7px 8px;border-bottom:1px solid var(--line)}
+  .mini-table td{padding:7px 8px;border-bottom:1px solid var(--line-2);color:var(--text-2)}
+  .mini-table td.num{font-family:var(--mono)}
+  .miss{color:var(--text-3);font-style:normal;opacity:.7}
+
+  .fp-form{display:grid;grid-template-columns:repeat(3,1fr);gap:11px;margin-bottom:14px}
+  @media (max-width:760px){.fp-form{grid-template-columns:1fr 1fr}}
+  .fp-form label{display:block;font-size:11.5px;color:var(--text-3);margin-bottom:4px}
+  .fp-form input{width:100%;padding:7px 10px;border:1px solid var(--line);border-radius:8px;
+                 font-size:12.5px;font-family:var(--mono);background:#FBFCFE}
+  .fp-form input:focus{outline:none;border-color:var(--brand);background:#fff}
+
+  .verdict{display:flex;align-items:center;gap:14px;padding:14px 16px;border-radius:11px;
+           background:linear-gradient(90deg,#F3F8FF 0%,#FBFDFF 100%);border:1px solid #D9E5FF;margin-bottom:16px}
+  .verdict .big{font-family:var(--mono);font-size:26px;font-weight:800;color:var(--brand-dark)}
+  .verdict .txt{font-size:13px;color:var(--text-2);line-height:1.65}
+  .meter{height:7px;border-radius:99px;background:#EDF1F8;overflow:hidden;margin-top:6px}
+  .meter i{display:block;height:100%;border-radius:99px;background:var(--brand)}
+  .empty{padding:26px;text-align:center;color:var(--text-3);font-size:13px}
+</style>
+
+<div class="page-head">
+  <div>
+    <h1>市场节点记忆</h1>
+    <div class="sub">把每次顶底的「原因」存下来 · 下次出现同类事件/政策时直接比对，而不是凭印象</div>
+  </div>
+  <div class="page-actions">
+    <button class="btn" id="seed-btn">重载内置节点</button>
+  </div>
+</div>
+
+<div class="kpi-row">
+  <div class="kpi"><div class="k"><span>节点总数</span></div><div class="v" id="k-nodes">–</div>
+    <div class="d">每个节点含驱动因子/清单/规则</div></div>
+  <div class="kpi"><div class="k"><span>区间高点</span><span class="badge top">顶</span></div>
+    <div class="v" id="k-high">–</div><div class="d" id="k-high-d">–</div></div>
+  <div class="kpi"><div class="k"><span>区间低点</span><span class="badge bottom">底</span></div>
+    <div class="v" id="k-low">–</div><div class="d" id="k-low-d">–</div></div>
+  <div class="kpi"><div class="k"><span>当前最像</span></div><div class="v" id="k-match">–</div>
+    <div class="d" id="k-match-d">先记录状态再比对</div></div>
+</div>
+
+<div class="reg-layout">
+  <div class="card">
+    <div class="card-head"><h2>历史节点</h2><span class="hint">点击查看</span></div>
+    <div id="ev-list"><div class="empty">加载中…</div></div>
+  </div>
+  <div class="card">
+    <div class="card-head"><h2 id="det-title">节点详情</h2><span class="hint" id="det-hint"></span></div>
+    <div id="det-body"><div class="empty">左侧选择一个节点</div></div>
+  </div>
+</div>
+
+<div class="card" style="margin-top:20px">
+  <div class="card-head">
+    <h2>当前状态比对</h2>
+    <span class="hint">留空表示该维度未采集，匹配会自动跳过并显示覆盖率</span>
+  </div>
+  <div class="fp-form">
+    <div><label>指数收盘</label><input id="f-close" type="number" step="0.01" placeholder="3675.46"></div>
+    <div><label>当日涨跌 %</label><input id="f-change" type="number" step="0.01" placeholder="0.61"></div>
+    <div><label>沪市成交额（亿元）</label><input id="f-turnover" type="number" step="1" placeholder="6820"></div>
+    <div><label>两融占流通市值 %</label><input id="f-margin" type="number" step="0.01" placeholder="未采集"></div>
+    <div><label>宽基 ETF 5日净流入（亿）</label><input id="f-etf" type="number" step="1" placeholder="未采集"></div>
+    <div><label>政策层级 0/1/2/3</label><input id="f-policy" type="number" step="1" min="0" max="3" placeholder="2"></div>
+    <div><label>外部冲击 0/1/2/3</label><input id="f-external" type="number" step="1" min="0" max="3" placeholder="1"></div>
+  </div>
+  <div style="display:flex;gap:10px;margin-bottom:16px">
+    <button class="btn primary" id="match-btn">比对并留存快照</button>
+    <button class="btn" id="only-match-btn">仅比对</button>
+  </div>
+  <div id="match-out"><div class="empty">填入收盘与成交额后比对</div></div>
+</div>
+
+<script>
+(function(){
+  var events = [];
+  var current = null;
+
+  function el(id){ return document.getElementById(id); }
+  function fmt(v, d){ return (v===null||v===undefined) ? '–' : Number(v).toFixed(d===undefined?2:d); }
+  function esc(s){ return String(s==null?'':s).replace(/[&<>"]/g, function(c){
+    return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]; }); }
+
+  function getJSON(url, opt){
+    return fetch(url, opt).then(function(r){ return r.json(); });
+  }
+
+  function renderList(){
+    var box = el('ev-list');
+    if(!events.length){ box.innerHTML = '<div class="empty">事件库为空</div>'; return; }
+    // 新的在前：21 个节点从 2005 到 2026，倒序更符合「最近先看」的习惯
+    box.innerHTML = events.slice().reverse().map(function(e){
+      var cls = e.event_type === 'top' ? 'top' : (e.event_type === 'bottom' ? 'bottom' : 'policy');
+      var name = e.event_type === 'top' ? '顶' : (e.event_type === 'bottom' ? '底' : '政策');
+      var grade = e.data_grade || 'A';
+      return '<div class="ev-item" data-key="' + esc(e.event_key) + '">' +
+        '<div class="ev-date">' + esc(e.event_date) + ' <span class="badge ' + cls + '">' + name + '</span>' +
+        (e.cycle_type ? ' <span class="ev-cycle">' + esc(e.cycle_type) + '</span>' : '') +
+        '<span class="ev-grade g-' + esc(grade) + '" title="数据等级：A 完整 / B 部分缺失 / C 仅点位">' + esc(grade) + '</span></div>' +
+        '<div class="ev-lab">' + esc(e.label) + '</div>' +
+        '<div class="ev-meta">极值 ' + fmt(e.price) + ' · 收盘 ' + fmt(e.close) + '</div></div>';
+    }).join('');
+    Array.prototype.forEach.call(box.querySelectorAll('.ev-item'), function(n){
+      n.addEventListener('click', function(){ selectEvent(n.getAttribute('data-key')); });
+    });
+  }
+
+  function selectEvent(key){
+    Array.prototype.forEach.call(document.querySelectorAll('.ev-item'), function(n){
+      n.classList.toggle('on', n.getAttribute('data-key') === key);
+    });
+    getJSON('/api/regime/events/' + encodeURIComponent(key)).then(function(e){
+      el('det-title').textContent = e.event_date + ' · ' +
+        (e.event_type === 'top' ? '阶段高点' : '阶段低点') +
+        (e.cycle_type ? ' · ' + e.cycle_type : '') +
+        ' · 数据等级 ' + (e.data_grade || 'A');
+      el('det-hint').textContent = e.label;
+      var html = '<div style="margin-bottom:14px">' + e.drivers.map(function(d){
+        return '<div class="layer"><div class="layer-k">' + esc(d.layer) + '</div>' +
+               '<div class="layer-v">' + esc(d.text) + '</div></div>';
+      }).join('') + '</div>';
+
+      html += '<div class="card-head" style="margin:18px 0 8px"><h2>当时判断清单</h2></div><table class="mini-table"><tbody>';
+      (e.checklist||[]).forEach(function(c){
+        html += '<tr><td style="width:26px">' + (c.hit ? '✓' : '✗') + '</td><td>' + esc(c.text) + '</td></tr>';
+      });
+      html += '</tbody></table>';
+
+      html += '<div class="card-head" style="margin:18px 0 8px"><h2>后续走势</h2></div><table class="mini-table"><tbody>';
+      Object.keys(e.aftermath||{}).forEach(function(k){
+        html += '<tr><td style="width:170px;color:var(--text-3)">' + esc(k) + '</td><td>' + esc(e.aftermath[k]) + '</td></tr>';
+      });
+      html += '</tbody></table>';
+
+      html += '<div class="card-head" style="margin:18px 0 4px"><h2>可复用规则</h2></div>';
+      html += (e.rules||[]).map(function(r){ return '<div class="rule"><i></i><span>' + esc(r) + '</span></div>'; }).join('');
+
+      html += '<div style="margin-top:16px;font-size:11.5px;color:var(--text-3);line-height:1.7">' +
+              esc(e.notes||'') + '<br>来源：' + esc(e.source||'') + '</div>';
+      el('det-body').innerHTML = html;
+    });
+  }
+
+  function renderKpi(){
+    el('k-nodes').textContent = events.length;
+    var top = events.filter(function(e){ return e.event_type==='top'; }).pop();
+    var bot = events.filter(function(e){ return e.event_type==='bottom'; }).pop();
+    if(top){
+      el('k-high').textContent = fmt(top.price);
+      el('k-high-d').textContent = top.event_date + ' 盘中 · 收 ' + fmt(top.close);
+    }
+    if(bot){
+      el('k-low').textContent = fmt(bot.price);
+      el('k-low-d').textContent = bot.event_date + ' 盘中 · 收 ' + fmt(bot.close);
+    }
+  }
+
+  function collect(){
+    var fp = {};
+    function put(id, key){
+      var v = el(id).value;
+      if(v !== ''){ fp[key] = Number(v); }
+    }
+    put('f-turnover','turnover_yi');
+    put('f-margin','margin_pct');
+    put('f-etf','etf_flow_5d');
+    put('f-policy','policy_level');
+    put('f-external','external_shock');
+    return fp;
+  }
+
+  function renderMatch(res){
+    var b = res.best;
+    var pct = Math.round((b ? b.score : 0) * 100);
+    var html = '<div class="verdict"><div class="big">' + pct + '%</div><div class="txt">' +
+      '<b>' + esc(res.verdict) + '</b> · ' + esc(res.advice) +
+      '<div class="meter"><i style="width:' + pct + '%"></i></div></div></div>';
+
+    html += '<table class="mini-table"><thead><tr><th>节点</th><th>类型</th><th>相似度</th>' +
+            '<th>覆盖率</th><th>一致</th><th>差异</th></tr></thead><tbody>';
+    (res.matches||[]).forEach(function(m){
+      html += '<tr><td class="num">' + esc(m.event_date) + '</td>' +
+        '<td><span class="badge ' + (m.event_type==='top'?'top':'bottom') + '">' +
+        (m.event_type==='top'?'顶':'底') + '</span></td>' +
+        '<td class="num">' + (m.score*100).toFixed(0) + '%</td>' +
+        '<td class="num">' + (m.coverage*100).toFixed(0) + '%</td>' +
+        '<td>' + m.same.length + ' 项</td><td>' + m.differ.length + ' 项</td></tr>';
+    });
+    html += '</tbody></table>';
+
+    if(b && b.differ.length){
+      html += '<div style="margin-top:14px;font-size:12.5px;color:var(--text-2)">' +
+              '<b>差异项（决定结论会不会变）：</b> ' +
+              b.differ.map(function(d){
+                return esc(d.label) + '（当前 ' + d.current + ' / 当时 ' + d.event + '）';
+              }).join('；') + '</div>';
+    }
+    if(b && b.missing && b.missing.length){
+      html += '<div style="margin-top:8px;font-size:12px;color:var(--text-3)">' +
+              '未采集：' + b.missing.map(function(m){ return esc(m.label); }).join('、') +
+              ' —— 补齐后相似度会更可靠</div>';
+    }
+    var pos = res.position || {};
+    var keys = [['top_risk','顶部风险'],['bottom_opportunity','底部机会']];
+    html += '<div style="display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-top:16px">';
+    keys.forEach(function(pair){
+      var s = pos[pair[0]] || {};
+      html += '<div style="border:1px solid var(--line);border-radius:10px;padding:12px 14px">' +
+        '<div style="font-size:12px;color:var(--text-3)">' + pair[1] + '</div>' +
+        '<div style="font-family:var(--mono);font-size:20px;font-weight:700;margin:4px 0">' +
+        (s.score===null||s.score===undefined ? '证据不足' : s.score + ' 分') + '</div>' +
+        '<div style="font-size:11.5px;color:var(--text-2);line-height:1.7">' +
+        ((s.hits||[]).map(function(h){ return '✓ ' + esc(h); }).join('<br>') || '无命中') + '</div></div>';
+    });
+    html += '</div>';
+    el('match-out').innerHTML = html;
+    el('k-match').textContent = pct + '%';
+    el('k-match-d').textContent = b ? (b.event_date + ' · 覆盖率 ' + Math.round(b.coverage*100) + '%') : '–';
+  }
+
+  function payload(withSnapshot){
+    var body = { fingerprint: collect() };
+    if(withSnapshot){
+      body.obs_date = new Date().toISOString().slice(0,10);
+    }
+    return body;
+  }
+
+  function doMatch(withSnapshot){
+    var body = payload(withSnapshot);
+    var btn = withSnapshot ? el('match-btn') : el('only-match-btn');
+    btn.disabled = true;
+    var chain = Promise.resolve();
+    if(withSnapshot && el('f-close').value !== ''){
+      chain = getJSON('/api/regime/observe', {
+        method:'POST', headers:{'Content-Type':'application/json'},
+        body: JSON.stringify({
+          close: Number(el('f-close').value),
+          change_pct: el('f-change').value === '' ? null : Number(el('f-change').value),
+          turnover_yi: el('f-turnover').value === '' ? null : Number(el('f-turnover').value),
+          extra: collect()
+        })
+      });
+    }
+    chain.then(function(){
+      return getJSON('/api/regime/match', {
+        method:'POST', headers:{'Content-Type':'application/json'},
+        body: JSON.stringify(body)
+      });
+    }).then(function(res){
+      if(res.error){ el('match-out').innerHTML = '<div class="empty">' + esc(res.error) + '</div>'; return; }
+      renderMatch(res);
+    }).catch(function(e){
+      el('match-out').innerHTML = '<div class="empty">请求失败：' + esc(e.message) + '</div>';
+    }).then(function(){ btn.disabled = false; });
+  }
+
+  function load(){
+    getJSON('/api/regime/events').then(function(d){
+      events = d.items || [];
+      renderList();
+      renderKpi();
+      if(events.length){ selectEvent(events[events.length-1].event_key); }
+    });
+  }
+
+  el('seed-btn').addEventListener('click', function(){ load(); });
+  el('match-btn').addEventListener('click', function(){ doMatch(true); });
+  el('only-match-btn').addEventListener('click', function(){ doMatch(false); });
+  load();
+})();
+</script>
+{% endblock %}

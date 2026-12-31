@@ -12,6 +12,7 @@ import json
 import os
 import sqlite3
 from contextlib import contextmanager
+from datetime import datetime
 
 DB_PATH = os.environ.get("QUANT_DB_PATH") or os.path.join("data", "quant.db")
 
@@ -34,9 +35,25 @@ CREATE TABLE IF NOT EXISTS signal (
     reason TEXT,
     ref_price REAL,
     suggest_shares INTEGER,
-    status TEXT DEFAULT 'pending',   -- pending / followed / ignored
+    status TEXT DEFAULT 'pending',   -- 兼容旧字段：pending / followed / ignored / expired
+    signal_uid TEXT,                 -- 幂等唯一 ID：code×strategy×交易日×原因
+    state TEXT DEFAULT 'NEW',        -- NEW/PUSHED/ACK/FILLED/EXPIRED/REJECTED
+    pushed_at TEXT,
+    acked_at TEXT,
+    filled_at TEXT,
+    dryrun INTEGER DEFAULT 0,        -- 1=模拟盘记录（链路相同但不推送）
     created_at TEXT DEFAULT (datetime('now','localtime')),
     followed_at TEXT
+);
+CREATE TABLE IF NOT EXISTS signal_transition_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    signal_id INTEGER,
+    from_state TEXT,
+    to_state TEXT,
+    reason TEXT,
+    actor TEXT,
+    ok INTEGER,
+    created_at TEXT DEFAULT (datetime('now','localtime'))
 );
 CREATE TABLE IF NOT EXISTS trade (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -98,6 +115,67 @@ CREATE TABLE IF NOT EXISTS ai_message (
     content TEXT NOT NULL,
     created_at TEXT DEFAULT (datetime('now','localtime'))
 );
+-- 试验台账：每次回测自动登记，回答「一共试过多少组参数」（DSR 的分母）
+CREATE TABLE IF NOT EXISTS trial_ledger (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    code TEXT NOT NULL,
+    strategy TEXT NOT NULL,
+    params TEXT NOT NULL DEFAULT '{}',
+    metrics TEXT NOT NULL DEFAULT '{}',
+    returns TEXT,                      -- 日收益序列 JSON（最多 500 点，估有效试验数用）
+    tag TEXT DEFAULT 'web_backtest',
+    created_at TEXT DEFAULT (datetime('now','localtime'))
+);
+-- 市场节点事件库：把「何时 / 为何 / 后来怎么走 / 下次怎么认」沉淀成结构化记录
+CREATE TABLE IF NOT EXISTS market_event (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_key TEXT NOT NULL UNIQUE,     -- 幂等键：日期+类型，如 2026-05-14-top
+    event_date TEXT NOT NULL,
+    event_type TEXT NOT NULL,           -- top / bottom / policy / shock
+    index_code TEXT DEFAULT '000001',
+    index_name TEXT DEFAULT '上证指数',
+    price REAL,                         -- 盘中极值
+    close REAL,                         -- 当日收盘
+    label TEXT,                         -- 一句话标签
+    cycle_type TEXT,                    -- 周期归类：全面泡沫顶/杠杆牛顶/政策底/市场底…
+    data_grade TEXT DEFAULT 'A',        -- 数据等级 A/B/C（C=仅有极值点位）
+    drivers TEXT DEFAULT '[]',          -- 驱动因子（分层 JSON）
+    fingerprint TEXT DEFAULT '{}',      -- 可量化状态指纹（用于相似度匹配）
+    checklist TEXT DEFAULT '[]',        -- 判断清单（条目 + 当时是否成立）
+    aftermath TEXT DEFAULT '{}',        -- 后续走势（可核算口径）
+    rules TEXT DEFAULT '[]',            -- 提炼出的可复用规则
+    notes TEXT,
+    source TEXT,                        -- 来源与数据时点
+    created_at TEXT DEFAULT (datetime('now','localtime'))
+);
+-- 每日状态观测：留存「当时的市场长相」，日后才能回溯匹配
+CREATE TABLE IF NOT EXISTS regime_observation (
+    obs_date TEXT PRIMARY KEY,
+    index_code TEXT DEFAULT '000001',
+    close REAL,
+    change_pct REAL,
+    turnover_yi REAL,
+    fingerprint TEXT DEFAULT '{}',
+    note TEXT,
+    created_at TEXT DEFAULT (datetime('now','localtime'))
+);
+-- 买入闸门审计：每次买入前检查落一条，用于统计「这个月追了几次高」
+CREATE TABLE IF NOT EXISTS buy_gate_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    code TEXT NOT NULL,
+    price REAL,
+    shares INTEGER,
+    verdict TEXT NOT NULL,          -- PASS / PASS_WITH_SKIP / REJECT / OVERRIDE / DISABLED
+    reasons TEXT DEFAULT '[]',
+    gates TEXT DEFAULT '[]',        -- 四道闸门逐条结论
+    metrics TEXT DEFAULT '{}',      -- run5 / cash_ratio_after / stop / risk_pct
+    source TEXT DEFAULT 'cli',      -- cli / api / follow_signal / manual_trade
+    note TEXT,
+    created_at TEXT DEFAULT (datetime('now','localtime'))
+);
+CREATE INDEX IF NOT EXISTS idx_trial_strategy ON trial_ledger(strategy);
+CREATE INDEX IF NOT EXISTS idx_market_event_date ON market_event(event_date);
+CREATE INDEX IF NOT EXISTS idx_buy_gate_created ON buy_gate_log(created_at);
 CREATE INDEX IF NOT EXISTS idx_signal_status ON signal(status);
 CREATE INDEX IF NOT EXISTS idx_signal_code ON signal(code);
 CREATE INDEX IF NOT EXISTS idx_ai_msg_session ON ai_message(session_id);
@@ -105,6 +183,22 @@ CREATE INDEX IF NOT EXISTS idx_ai_msg_session ON ai_message(session_id);
 
 # 信号质量结算列（ALTER TABLE 迁移添加）
 _OUTCOME_COLS = ["ret_1d", "ret_5d", "ret_20d", "settled_at"]
+
+# 信号状态机列（批次2；旧库 ALTER 补列 + 回填，历史信号全部保留）
+# 市场节点表补列（历史顶底批量入库；旧库 ALTER 补列）
+_MARKET_EVENT_COLS = {
+    "cycle_type": "TEXT",
+    "data_grade": "TEXT DEFAULT 'A'",
+}
+
+_SIGNAL_STATE_COLS = {
+    "signal_uid": "TEXT",
+    "state": "TEXT DEFAULT 'NEW'",
+    "pushed_at": "TEXT",
+    "acked_at": "TEXT",
+    "filled_at": "TEXT",
+    "dryrun": "INTEGER DEFAULT 0",
+}
 
 
 @contextmanager
@@ -142,6 +236,16 @@ def init_db() -> None:
         for col in _OUTCOME_COLS:
             if col not in sig_cols:
                 conn.execute(f"ALTER TABLE signal ADD COLUMN {col} REAL")
+        # 状态机迁移：先补列，再回填历史信号（按旧 status 推断状态）
+        for col, decl in _SIGNAL_STATE_COLS.items():
+            if col not in sig_cols:
+                conn.execute(f"ALTER TABLE signal ADD COLUMN {col} {decl}")
+        conn.execute("UPDATE signal SET signal_uid='sig-' || id WHERE signal_uid IS NULL")
+        conn.execute("""UPDATE signal SET state=CASE status
+                        WHEN 'followed' THEN 'FILLED'
+                        WHEN 'ignored' THEN 'REJECTED'
+                        WHEN 'expired' THEN 'EXPIRED'
+                        ELSE 'NEW' END WHERE state IS NULL""")
         # 旧库迁移：watchlist 表补 industry 列（AI 板块联动配置，可空）
         wl_cols = {r[1] for r in conn.execute("PRAGMA table_info(watchlist)")}
         if "industry" not in wl_cols:
@@ -159,6 +263,11 @@ def init_db() -> None:
         # 回填历史数据：备注里写明"导入"的流水标记为 import（幂等，不覆盖已有标记）
         conn.execute("UPDATE trade SET origin='import' "
                      "WHERE origin='manual' AND note LIKE '%导入%'")
+        # 旧库迁移：market_event 表补周期归类与数据等级
+        me_cols = {r[1] for r in conn.execute("PRAGMA table_info(market_event)")}
+        for col, decl in _MARKET_EVENT_COLS.items():
+            if col not in me_cols:
+                conn.execute(f"ALTER TABLE market_event ADD COLUMN {col} {decl}")
 
 
 # ---------- watchlist ----------
@@ -205,19 +314,47 @@ def remove_watchlist(wid: int) -> None:
 # ---------- signal ----------
 
 def add_signal(code, name, side, strategy, reason, ref_price, suggest_shares) -> int:
+    """兼容旧调用；新代码请用 add_signal_unique 获得幂等保护。"""
     with db() as conn:
         cur = conn.execute(
-            "INSERT INTO signal(code,name,side,strategy,reason,ref_price,suggest_shares) VALUES(?,?,?,?,?,?,?)",
-            (code, name, side, strategy, reason, ref_price, suggest_shares),
+            "INSERT INTO signal(code,name,side,strategy,reason,ref_price,suggest_shares,signal_uid) "
+            "VALUES(?,?,?,?,?,?,?,?)",
+            (code, name, side, strategy, reason, ref_price, suggest_shares,
+             f"legacy-{datetime.now().strftime('%Y%m%d%H%M%S%f')}"),
         )
         return cur.lastrowid
 
 
-def list_signals(status: str | None = None) -> list[sqlite3.Row]:
+def add_signal_unique(code, name, side, strategy, reason, ref_price,
+                      suggest_shares, uid: str, dryrun: bool = False) -> int | None:
+    """幂等登记信号：同一 uid 已存在则跳过，返回 None；dryrun=1 落库但不推送。"""
     with db() as conn:
+        # 已忽略/已过期的旧信号不占幂等位：用户忽略后条件仍满足时应再次提醒
+        dup = conn.execute(
+            "SELECT 1 FROM signal WHERE signal_uid=? "
+            "AND COALESCE(state,'NEW') NOT IN ('REJECTED','EXPIRED') LIMIT 1",
+            (uid,)).fetchone()
+        if dup:
+            return None
+        cur = conn.execute(
+            "INSERT INTO signal(code,name,side,strategy,reason,ref_price,suggest_shares,"
+            "signal_uid,dryrun) VALUES(?,?,?,?,?,?,?,?,?)",
+            (code, name, side, strategy, reason, ref_price, suggest_shares,
+             uid, 1 if dryrun else 0),
+        )
+        return cur.lastrowid
+
+
+def list_signals(status: str | None = None, include_dryrun: bool = False) -> list[sqlite3.Row]:
+    with db() as conn:
+        where, args = [], []
+        if not include_dryrun:
+            where.append("COALESCE(dryrun,0)=0")
         if status:
-            return conn.execute("SELECT * FROM signal WHERE status=? ORDER BY id DESC", (status,)).fetchall()
-        return conn.execute("SELECT * FROM signal ORDER BY id DESC").fetchall()
+            where.append("status=?")
+            args.append(status)
+        sql = "SELECT * FROM signal" + (" WHERE " + " AND ".join(where) if where else "")
+        return conn.execute(sql + " ORDER BY id DESC", args).fetchall()
 
 
 def get_signal(sid: int) -> sqlite3.Row | None:
@@ -256,18 +393,32 @@ def duplicate_today(code: str, strategy: str) -> bool:
         return row is not None
 
 
+_STATUS_TO_STATE = {"pending": "NEW", "followed": "FILLED",
+                    "ignored": "REJECTED", "expired": "EXPIRED"}
+
+
 def set_signal_status(sid: int, status: str) -> None:
+    """兼容旧入口；同步 state 与四时间戳（正式路径请用 signal_state.transition）。"""
+    state = _STATUS_TO_STATE.get(status)
     with db() as conn:
-        conn.execute("UPDATE signal SET status=?, followed_at=datetime('now','localtime') WHERE id=?",
-                     (status, sid))
+        if state == "FILLED":
+            conn.execute("UPDATE signal SET status=?, state=?, filled_at=COALESCE(filled_at,datetime('now','localtime')), "
+                         "acked_at=COALESCE(acked_at,datetime('now','localtime')), "
+                         "followed_at=datetime('now','localtime') WHERE id=?", (status, state, sid))
+        elif state:
+            conn.execute("UPDATE signal SET status=?, state=?, followed_at=datetime('now','localtime') WHERE id=?",
+                         (status, state, sid))
+        else:
+            conn.execute("UPDATE signal SET status=?, followed_at=datetime('now','localtime') WHERE id=?",
+                         (status, sid))
 
 
 def ignore_all_pending() -> int:
-    """一键忽略：把全部待处理信号置为已忽略，返回影响条数。"""
+    """一键忽略：把全部待处理信号置为已忽略（同步终态），返回影响条数。"""
     with db() as conn:
         cur = conn.execute(
-            "UPDATE signal SET status='ignored', followed_at=datetime('now','localtime') "
-            "WHERE status='pending'")
+            "UPDATE signal SET status='ignored', state='REJECTED', "
+            "followed_at=datetime('now','localtime') WHERE status='pending'")
         return cur.rowcount
 
 
@@ -312,7 +463,8 @@ def expire_stale_signals(max_trade_days: int = 3,
             expired = (datetime.now() - datetime.strptime(d0, "%Y-%m-%d")).days >= 5
         if expired:
             with db() as conn:
-                conn.execute("UPDATE signal SET status='expired' WHERE id=?", (s["id"],))
+                conn.execute("UPDATE signal SET status='expired', state='EXPIRED', "
+                             "followed_at=datetime('now','localtime') WHERE id=?", (s["id"],))
             n += 1
     return n
 
@@ -480,12 +632,90 @@ def list_snapshots(limit: int = 90) -> list[sqlite3.Row]:
         return conn.execute("SELECT * FROM asset_snapshot ORDER BY snap_date DESC LIMIT ?", (limit,)).fetchall()
 
 
+# ---------- trial_ledger（试验台账） ----------
+
+def add_trial(code: str, strategy: str, params: dict, metrics: dict,
+              returns: list[float] | None = None, tag: str = "web_backtest") -> int:
+    """登记一次回测试验；returns 只存最多 500 点，避免台账膨胀。"""
+    ret_json = None
+    if returns:
+        vals = [float(x) for x in returns if x == x and abs(x) != float("inf")][-500:]
+        ret_json = json.dumps(vals)
+    with db() as conn:
+        cur = conn.execute(
+            "INSERT INTO trial_ledger(code,strategy,params,metrics,returns,tag) VALUES(?,?,?,?,?,?)",
+            (code, strategy, json.dumps(params, ensure_ascii=False, default=str),
+             json.dumps(metrics, ensure_ascii=False, default=str), ret_json, tag),
+        )
+        return cur.lastrowid
+
+
+def list_trials(limit: int = 50, strategy: str | None = None) -> list[sqlite3.Row]:
+    with db() as conn:
+        if strategy:
+            return conn.execute(
+                "SELECT * FROM trial_ledger WHERE strategy=? ORDER BY id DESC LIMIT ?",
+                (strategy, limit)).fetchall()
+        return conn.execute("SELECT * FROM trial_ledger ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+
+
+def trial_count(strategy: str | None = None) -> int:
+    with db() as conn:
+        if strategy:
+            row = conn.execute("SELECT COUNT(*) AS n FROM trial_ledger WHERE strategy=?",
+                               (strategy,)).fetchone()
+        else:
+            row = conn.execute("SELECT COUNT(*) AS n FROM trial_ledger").fetchone()
+        return int(row["n"])
+
+
+def trial_return_series(strategy: str | None = None, limit: int = 30) -> list[list[float]]:
+    """取台账中的日收益序列（供相关矩阵法估有效试验数）。"""
+    rows = list_trials(limit, strategy)
+    out = []
+    for r in rows:
+        if not r["returns"]:
+            continue
+        try:
+            vals = json.loads(r["returns"])
+        except json.JSONDecodeError:
+            continue
+        if vals:
+            out.append([float(x) for x in vals])
+    return out
+
+
 # ---------- push_log ----------
 
 def log_push(channel: str, title: str, content: str, status: str) -> None:
     with db() as conn:
         conn.execute("INSERT INTO push_log(channel,title,content,status) VALUES(?,?,?,?)",
                      (channel, title, content, status))
+
+
+# ---------- 买入闸门审计 ----------
+
+def add_buy_gate_log(code: str, price: float | None, shares: int | None, verdict: str,
+                     reasons: list | None = None, gates: list | None = None,
+                     metrics: dict | None = None, source: str = "cli",
+                     note: str = "") -> int:
+    with db() as conn:
+        cur = conn.execute(
+            "INSERT INTO buy_gate_log(code,price,shares,verdict,reasons,gates,metrics,source,note)"
+            " VALUES(?,?,?,?,?,?,?,?,?)",
+            (code, price, shares, verdict,
+             json.dumps(reasons or [], ensure_ascii=False),
+             json.dumps(gates or [], ensure_ascii=False),
+             json.dumps(metrics or {}, ensure_ascii=False),
+             source, note))
+        return cur.lastrowid
+
+
+def list_buy_gate_log(limit: int = 50) -> list[sqlite3.Row]:
+    with db() as conn:
+        return conn.execute(
+            "SELECT * FROM buy_gate_log ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+
 
 # ---------- AI 会话（对话持久化） ----------
 

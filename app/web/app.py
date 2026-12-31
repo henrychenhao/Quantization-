@@ -16,12 +16,14 @@ from app import db
 from app.account import core as account
 from app.backtest.engine import Fees, run_backtest
 from app.backtest.report import compute_metrics
+from app.backtest import validation as bt_validation
 from app.config import load_config
 from app.datasource import etf_premium, industry_map, sector, stock_dict
 from app.datasource.akshare_source import AkShareSource, INDEX_CODES
 from app.datasource.base import is_etf
 from app.datasource.kline_store import get_or_fetch
 from app.engine import signals as signal_engine
+from app.engine import signal_state
 from app.engine.outcome import strategy_stats
 from app.engine.recommend import CATEGORY, recommend
 from app.notify import wecom
@@ -46,6 +48,12 @@ wecom.init(cfg.get("push", {}))
 @app.on_event("startup")
 def _warm_stock_dict():
     """服务启动时后台预热全市场标的字典（缺失/过期时自动拉取，不阻塞启动）。"""
+    from app import selfcheck, version
+    version.log_startup()
+    try:
+        selfcheck.run(cfg)
+    except Exception as e:
+        print(f"[selfcheck] 启动自检失败：{e}")
     stock_dict.ensure_ready_async()
 
 def _strategy_meta() -> list[dict]:
@@ -64,6 +72,19 @@ def _to(m: dict) -> dict:
         else:
             out[k] = v
     return out
+
+
+def _safe(v):
+    """递归转成可 JSON 序列化结构（深度验证结果含 numpy 标量 / Timestamp）。"""
+    if isinstance(v, pd.Timestamp):
+        return v.strftime("%Y-%m-%d")
+    if hasattr(v, "item"):
+        return v.item()
+    if isinstance(v, dict):
+        return {k: _safe(x) for k, x in v.items()}
+    if isinstance(v, (list, tuple)):
+        return [_safe(x) for x in v]
+    return v
 
 
 def _last_prices(codes: list[str]) -> dict[str, float]:
@@ -143,6 +164,11 @@ def page_watchlist(request: Request):
 @app.get("/signals")
 def page_signals(request: Request):
     return templates.TemplateResponse(request, "signals.html", {"active": "signals", "strategies": _strategy_meta()})
+
+
+@app.get("/regime")
+def page_regime(request: Request):
+    return templates.TemplateResponse(request, "regime.html", {"active": "regime"})
 
 
 @app.get("/account")
@@ -536,16 +562,68 @@ class ManualTradeReq(BaseModel):
     shares: int
     fee: float = 0.0
     note: str = ""
+    # 买入前四道硬闸门需要的卖出计划；写不出就只能 override_reason 强制记账
+    stop: float | None = None
+    deadline: str | None = None
+    invalidate: str | None = None
+    override_reason: str = ""
 
 
 @app.post("/api/trades")
 def api_manual_trade(body: ManualTradeReq):
-    """手动记账：不依赖信号直接记一笔成交，现金与持仓按全部流水重推。"""
+    """手动记账：不依赖信号直接记一笔成交，现金与持仓按全部流水重推。
+
+    买入走「四道硬闸门」（位置/时点/计划/现金）：不通过则拒记，
+    券商已成交的情况必须给 override_reason，按 OVERRIDE 留痕。
+    """
+    plan = None
+    if any(v is not None for v in (body.stop, body.deadline, body.invalidate)):
+        plan = {"stop": body.stop, "deadline": body.deadline,
+                "invalidate": body.invalidate}
     try:
         return account.manual_trade(body.code.strip(), body.side, body.price,
-                                    body.shares, body.fee, body.note)
+                                    body.shares, body.fee, body.note,
+                                    plan=plan, cfg=cfg, gate=True,
+                                    override_reason=body.override_reason)
     except ValueError as e:
         return JSONResponse(status_code=400, content={"error": str(e)})
+
+
+@app.get("/api/buy_gate/check")
+def api_buy_gate_check(code: str, price: float, shares: int = 0,
+                       stop: float | None = None, target: float | None = None,
+                       deadline: str | None = None, invalidate: str | None = None,
+                       backfill: bool = False, record: bool = False,
+                       fee: float = 0.0):
+    """买入前四道硬闸门预检（不改账本；record=true 才写审计日志）。"""
+    from app.engine import buy_gate
+    plan = None
+    if any(v is not None for v in (stop, target, deadline, invalidate)):
+        plan = {"stop": stop, "target": target,
+                "deadline": deadline, "invalidate": invalidate}
+    res = buy_gate.evaluate(code.strip(), price, shares, plan=plan, cfg=cfg,
+                            live=not backfill, fee=fee)
+    if record:
+        res["log_id"] = buy_gate.log_result(res, "api", "")
+    return res
+
+
+@app.get("/api/buy_gate/log")
+def api_buy_gate_log(days: int = 30, limit: int = 50):
+    """闸门审计：通过率 + 拦截构成 + 明细。"""
+    import json as _json
+
+    from app.engine import buy_gate
+    items = []
+    for r in buy_gate.history(limit):
+        d = dict(r)
+        for k in ("reasons", "gates", "metrics"):
+            try:
+                d[k] = _json.loads(d.get(k) or ("[]" if k != "metrics" else "{}"))
+            except (TypeError, ValueError):
+                pass
+        items.append(d)
+    return {"stats": buy_gate.stats(days), "items": items}
 
 
 class DividendReq(BaseModel):
@@ -731,15 +809,205 @@ def api_set_build_date(tid: int, body: BuildDateReq):
 
 @app.post("/api/signals/{sid}/ignore")
 def api_signal_ignore(sid: int):
-    db.set_signal_status(sid, "ignored")
-    return {"ok": True}
+    ok = signal_state.reject(sid)
+    return {"ok": ok, "state": signal_state.state_of(sid)}
+
+
+@app.post("/api/signals/{sid}/ack")
+def api_signal_ack(sid: int):
+    """人工确认：记录 acked_at，为信号→成交延迟归因提供分母。"""
+    ok = signal_state.ack(sid)
+    return {"ok": ok, "state": signal_state.state_of(sid)}
+
+
+@app.get("/api/signal_state")
+def api_signal_state():
+    """状态机看板：各状态数量 + 非法迁移审计（正常系统应为 0 或极少）。"""
+    return {"states": signal_state.state_stats(),
+            "illegal": signal_state.illegal_attempts(20)}
 
 
 @app.post("/api/signals/ignore_all")
 def api_signals_ignore_all():
-    """一键忽略：清空全部待处理信号，返回忽略条数。"""
-    n = db.ignore_all_pending()
+    """一键忽略：清空全部待处理信号，返回忽略条数（走状态机并留审计）。"""
+    n = signal_state.bulk_transition("REJECTED", "一键忽略")
     return {"ok": True, "ignored": n}
+
+
+# ---------- API: 市场节点事件库（regime memory） ----------
+
+@app.get("/api/regime/events")
+def api_regime_events(event_type: str | None = None, brief: bool = True):
+    """历史顶底节点列表（内置节点幂等写入，不覆盖用户自建节点）。
+
+    21 个节点带上 drivers/rules 后单次响应近 70KB，列表页只用得到摘要，
+    故默认返回 brief；要看完整内容走 /api/regime/events/{key}。
+    """
+    from app.regime import events as ev_store
+    ev_store.seed()
+    evs = ev_store.list_events(event_type)
+    if brief:
+        keep = ("id", "event_key", "event_date", "event_type", "cycle_type",
+                "data_grade", "price", "close", "label")
+        evs = [{k: e.get(k) for k in keep} for e in evs]
+    return {"total": len(evs), "items": evs}
+
+
+@app.get("/api/regime/events/{key}")
+def api_regime_event(key: str):
+    from app.regime import events as ev_store
+    ev_store.seed()
+    e = ev_store.get_event(key)
+    if e is None:
+        return JSONResponse(status_code=404, content={"error": f"未找到节点 {key}"})
+    return e
+
+
+class RegimeMatchReq(BaseModel):
+    fingerprint: dict = {}
+    obs_date: str | None = None       # 用已存快照比对；与 fingerprint 同时给时优先快照
+
+
+@app.post("/api/regime/match")
+def api_regime_match(body: RegimeMatchReq):
+    """把当前状态指纹与事件库比对，返回最像的节点、差异项与位置仪表。"""
+    from app.regime import events as ev_store
+    from app.regime import fingerprint as fp_mod
+    ev_store.seed()
+    if body.obs_date:
+        saved = next((o for o in ev_store.list_observations(365)
+                      if o["obs_date"] == body.obs_date), None)
+        if saved is None:
+            return JSONResponse(status_code=404,
+                                content={"error": f"未找到 {body.obs_date} 的观测快照"})
+        cur = saved["fingerprint"]
+    else:
+        cur = body.fingerprint or {}
+    if not cur:
+        latest = ev_store.latest_observation()
+        if latest is None:
+            return JSONResponse(status_code=400,
+                                content={"error": "请提供 fingerprint，或先记录观测快照"})
+        cur = latest["fingerprint"]
+    res = fp_mod.match(cur, ev_store.list_events())
+    res["fingerprint"] = cur
+    res["position"] = fp_mod.position_score(cur)
+    return res
+
+
+@app.get("/api/regime/observations")
+def api_regime_observations(limit: int = 30):
+    from app.regime import events as ev_store
+    return {"items": ev_store.list_observations(limit)}
+
+
+class RegimeObsReq(BaseModel):
+    obs_date: str | None = None
+    close: float
+    change_pct: float | None = None
+    turnover_yi: float | None = None
+    high: float | None = None
+    low: float | None = None
+    extra: dict = {}
+    note: str = ""
+
+
+@app.post("/api/regime/observe")
+def api_regime_observe(body: RegimeObsReq):
+    """记录一次状态观测（同日重复提交覆盖）。"""
+    from datetime import date as _date
+    from app.regime import observe as obs
+    from app.regime import fingerprint as fp_mod
+    bad = [k for k in (body.extra or {}) if k not in fp_mod.DIMS]
+    if bad:
+        return JSONResponse(status_code=400,
+                            content={"error": f"未知维度：{', '.join(bad)}",
+                                     "allowed": list(fp_mod.DIMS)})
+    d = body.obs_date or _date.today().isoformat()
+    return obs.record(d, body.close, body.change_pct, body.turnover_yi,
+                      body.high, body.low, body.extra, body.note)
+
+
+# ---------- API: 版本 / 自检 / 数据体检（批次4） ----------
+
+@app.get("/api/version")
+def api_version():
+    from app import version
+    return version.info()
+
+
+@app.get("/api/selfcheck")
+def api_selfcheck():
+    from app import selfcheck
+    return selfcheck.run(cfg, write_log=False)
+
+
+@app.get("/api/data_health")
+def api_data_health():
+    from app import data_health
+    return data_health.check(cfg)
+
+
+# ---------- API: 熔断 / 压力 / 对账（批次3） ----------
+
+@app.get("/api/kill_switch")
+def api_kill_switch():
+    from app.engine import kill_switch
+    return kill_switch.state()
+
+
+class KillSwitchReq(BaseModel):
+    level: str                      # PAUSE / HALT / NORMAL
+    reason: str = ""
+    confirm: bool = False           # 降到 NORMAL 必须显式确认
+
+
+@app.post("/api/kill_switch")
+def api_kill_switch_set(body: KillSwitchReq):
+    from app.engine import kill_switch
+    if body.level not in ("PAUSE", "HALT", "NORMAL"):
+        return JSONResponse(status_code=400, content={"error": "level 必须是 PAUSE/HALT/NORMAL"})
+    try:
+        if body.level == "NORMAL":
+            if not body.confirm:
+                return JSONResponse(status_code=400,
+                                    content={"error": "恢复 NORMAL 需要 confirm=true（人工确认）"})
+            return kill_switch.resume("user", body.reason or "人工恢复")
+        return kill_switch.raise_to(body.level, body.reason, "user")
+    except ValueError as e:
+        return JSONResponse(status_code=400, content={"error": str(e)})
+
+
+@app.get("/api/risk/evaluate")
+def api_risk_evaluate():
+    from app.engine import kill_switch
+    return kill_switch.evaluate_risk(cfg)
+
+
+@app.get("/api/stress")
+def api_stress():
+    from app.engine import stress
+    return stress.stress(cfg)
+
+
+@app.get("/api/reconcile")
+def api_reconcile():
+    from app.engine import reconcile
+    return reconcile.daily_reconcile(cfg)
+
+
+class ReconcileReq(BaseModel):
+    date: str = ""
+    cash: float
+    positions: list[dict] = []
+
+
+@app.post("/api/reconcile")
+def api_reconcile_submit(body: ReconcileReq):
+    """直接提交券商快照比对（不落盘、不改账本）。"""
+    from app.engine import reconcile
+    return reconcile.compare({"date": body.date, "cash": body.cash,
+                              "positions": body.positions}, cfg)
 
 
 # ---------- API: backtest ----------
@@ -750,6 +1018,7 @@ class BacktestReq(BaseModel):
     start: str | None = None
     end: str | None = None
     capital: float = 100000.0
+    deep: bool = False          # 深度验证：真 walk-forward / MC / PBO / DSR（较慢）
 
 
 @app.post("/api/backtest")
@@ -775,12 +1044,30 @@ def api_backtest(req: BacktestReq):
         sdf = strategy.compute(df)
         res = run_backtest(sdf, strategy, req.capital, fees, code=req.code)
         m = compute_metrics(res, req.capital)
-        rows.append({
+        # 每次运行自动登记试验台账：没有试验数 N，DSR 无从谈起
+        db.add_trial(
+            req.code, sc, dict(strategy.params),
+            {k: m[k] for k in ("total_return", "sharpe", "max_drawdown",
+                               "n_trades", "win_rate") if k in m},
+            res.equity.pct_change().dropna().tolist(),
+        )
+        row = {
             **_to(m), "code": sc, "name": strategy.name,
             "trades": [{"date": d.strftime("%Y-%m-%d"), "side": s,
                         "price": round(p, 3), "shares": n, "fee": round(f, 2)}
                        for (d, s, p, n, f) in res.trades],
-        })
+            "trial_count": db.trial_count(sc),
+        }
+        if req.deep:
+            try:
+                val = bt_validation.deep_validate(
+                    df, type(strategy), req.capital, fees, req.code,
+                    params=dict(strategy.params),
+                    n_trials=max(1.0, float(row["trial_count"])))
+                row["validation"] = _safe(val)
+            except Exception as e:
+                row["validation"] = {"error": f"深度验证失败：{e}"}
+        rows.append(row)
         eq = res.equity
         curves[sc] = [round(v, 2) for v in eq.tolist()]
         peak = eq.cummax()
@@ -793,6 +1080,30 @@ def api_backtest(req: BacktestReq):
         "benchmark": benchmark or [], "drawdown": drawdown,
         "kline": {"start": df.index[0].strftime("%Y-%m-%d"),
                   "end": df.index[-1].strftime("%Y-%m-%d"), "days": len(df)},
+    }
+
+
+@app.get("/api/trials")
+def api_trials(limit: int = 50, strategy: str | None = None):
+    """试验台账摘要：回答「一共试过多少组参数」，并给有效试验数（相关矩阵法）。"""
+    rows = db.list_trials(limit, strategy)
+    out = []
+    for r in rows:
+        try:
+            params = json.loads(r["params"] or "{}")
+            metrics = json.loads(r["metrics"] or "{}")
+        except json.JSONDecodeError:
+            params, metrics = {}, {}
+        out.append({
+            "id": r["id"], "code": r["code"], "strategy": r["strategy"],
+            "params": params, "metrics": metrics, "tag": r["tag"],
+            "created_at": r["created_at"],
+        })
+    series = [pd.Series(s) for s in db.trial_return_series(strategy)]
+    return {
+        "total": db.trial_count(strategy),
+        "effective": round(bt_validation.effective_trials(series), 2) if series else 1.0,
+        "trials": out,
     }
 
 

@@ -310,5 +310,27 @@ def system_prompt(scope_code: str | None, cfg: dict) -> str:
         parts.append("")
     parts.append("【账户概况】" + portfolio_context())
     parts.append("")
+    # 风控上下文（批次4）：杜绝「AI 说买、风控说危险」的自相矛盾
+    try:
+        from app.engine import concentration, exits, kill_switch
+        ex = exits.evaluate(cfg)
+        danger = []
+        for it in ex.get("items", []):
+            if it.get("severity") == "danger":
+                txt = "; ".join(h["text"] for h in it.get("hits", [])
+                                if h.get("severity") == "danger")
+                danger.append(f"{it['code']}：{txt}")
+        parts.append("【风控·退出纪律】" +
+                     ("；".join(danger[:6]) if danger else "当前无 danger 级持仓"))
+        cc = concentration.evaluate(cfg)
+        alerts = cc.get("alerts") or []
+        parts.append("【风控·集中度】" +
+                     ("；".join(str(a) for a in alerts[:6]) if alerts else "当前无集中度告警"))
+        parts.append("【风控·熔断】" + kill_switch.state()["level"])
+        parts.append("5) 风控结论优先：出现 danger 或集中度告警时，不得给出相反的买入建议；"
+                     "先陈述风险，再讨论其它可能。")
+    except Exception as e:
+        parts.append(f"【风控上下文获取失败】{type(e).__name__}：{e}")
+    parts.append("")
     parts.append(strategy_knowledge())
     return "\n".join(parts)
